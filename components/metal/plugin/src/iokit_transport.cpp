@@ -81,3 +81,16 @@ std::unique_ptr<Transport> openKernelGpu(std::string* why) {
 }
 
 }  // namespace hakios::metal
+
+#if defined(__APPLE__) && defined(_LIBCPP_VERSION)
+namespace std { inline namespace __1 {
+[[__gnu__::__pure__]] _LIBCPP_EXPORTED_FROM_ABI size_t __hash_memory(_LIBCPP_NOESCAPE const void* ptr, size_t size) _NOEXCEPT {
+    const auto* p = static_cast<const unsigned char*>(ptr);
+    size_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < size; ++i) {
+        h = (h ^ p[i]) * 1099511628211ULL;
+    }
+    return h;
+}
+}}
+#endif

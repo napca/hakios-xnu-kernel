@@ -28,6 +28,8 @@
 /* what is said goes to the loader's log as it is said, and to the kernel's (board/log.h) */
 #include "log.h"
 #define printf hakios_say
+#include "mmio.h"
+#include "spmi.h"
 
 #define LOADER_BATTERY_MAGIC            0x2154544142574452ULL
 #define LOADER_BATTERY_VERSION          1
@@ -460,6 +462,111 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+/* ---- PMI8998 Fuel Gauge (qcom,pmi8998-fg) over SPMI ------------------------------------------------ */
+
+#define FG_BATT_SOC_PERIPH      0x240u
+#define FG_BATT_SOC_MONOTONIC   0x09u
+#define FG_BATT_INFO_PERIPH     0x241u
+#define FG_BATT_INFO_TEMP_LSB   0x50u
+#define FG_BATT_INFO_VBATT_LSB  0xa0u
+#define FG_BATT_INFO_IBATT_LSB  0xa2u
+#define SMB2_CHGR_PERIPH        0x210u
+#define SMB2_CHGR_STATUS_1      0x06u
+#define SMB2_USBIN_PERIPH       0x213u
+#define SMB2_USBIN_INT_RT_STS   0x10u
+
+static struct hakios_spmi fg_arb;
+static uint32_t fg_soc_chan, fg_info_chan, fg_chgr_chan, fg_usbin_chan;
+static bool fg_has_chgr, fg_has_usbin;
+
+static bool
+fg_find_channel(struct hakios_spmi *arb, uint16_t periph, uint32_t *out)
+{
+	for (uint32_t i = 0; i < arb->channels; i++) {
+		uint32_t map = hakios_spmi_channel_map(arb, i);
+		if (map != 0 && SPMI_ID_OF(map) == periph) {
+			*out = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+static const char *
+fg_read(uint32_t chan, uint8_t reg, uint8_t *buf, uint32_t n)
+{
+	const char *problem;
+
+	hakios_spmi_lock();
+	problem = hakios_spmi_read(hakios_spmi_observer(&fg_arb, chan), reg, buf, n);
+	hakios_spmi_unlock();
+	return problem;
+}
+
+static void
+pmi8998_fg_poll(void)
+{
+	uint8_t soc_raw = 0, tmp[2] = { 0, 0 }, vb[2] = { 0, 0 }, ib[2] = { 0, 0 };
+	uint8_t chgr_st = 0, usbin_st = 0;
+	struct hakios_battery_state b = { .size = sizeof(b) };
+	int temp_k4, uv, ua;
+
+	const char *err = NULL;
+	if ((err = fg_read(fg_soc_chan, FG_BATT_SOC_MONOTONIC, &soc_raw, 1)) != NULL ||
+	    (err = fg_read(fg_info_chan, FG_BATT_INFO_VBATT_LSB, vb, 2)) != NULL ||
+	    (err = fg_read(fg_info_chan, FG_BATT_INFO_IBATT_LSB, ib, 2)) != NULL ||
+	    (err = fg_read(fg_info_chan, FG_BATT_INFO_TEMP_LSB, tmp, 2)) != NULL) {
+		static bool once_err;
+		if (!once_err) {
+			once_err = true;
+			printf("battery: fg read failed: %s\n", err);
+		}
+		battery_failures++;
+		return;
+	}
+	uv = (int)(((uint64_t)((uint32_t)vb[0] | ((uint32_t)vb[1] << 8)) * 122070ULL) / 1000ULL);
+	ua = (int)(((int64_t)(int16_t)((uint16_t)ib[0] | ((uint16_t)ib[1] << 8)) * 488281LL) / 1000LL);
+	temp_k4 = (int)(((uint32_t)tmp[0] | ((uint32_t)(tmp[1] & 0x07u) << 8)));
+	b.percent_hundredths = ((int)soc_raw * 10000 + 127) / 255;
+	b.voltage_uv = uv;
+	b.current_ua = -ua;     /* > 0 while taking charge */
+	b.temperature_hundredths = (temp_k4 * 25) - 27315;
+	b.present = 1;
+	b.status = 2;           /* POWER_SUPPLY_STATUS_DISCHARGING */
+	if (fg_has_usbin && fg_read(fg_usbin_chan, SMB2_USBIN_INT_RT_STS, &usbin_st, 1) == NULL) {
+		b.external = (usbin_st & 0x10u) != 0;
+	}
+	if (fg_has_chgr && fg_read(fg_chgr_chan, SMB2_CHGR_STATUS_1, &chgr_st, 1) == NULL) {
+		uint8_t st = chgr_st & 0x07u;
+		if (st >= 1 && st <= 5) {
+			b.status = 1;   /* POWER_SUPPLY_STATUS_CHARGING */
+		} else if (st == 6) {
+			b.status = 4;   /* POWER_SUPPLY_STATUS_FULL */
+		} else if (b.external) {
+			b.status = 3;   /* POWER_SUPPLY_STATUS_NOT_CHARGING */
+		}
+	}
+	static bool once;
+	if (!once) {
+		once = true;
+		printf("battery: fg soc_raw=%u (%d.%02d%%) vb=%u mV ib=%d mA temp=%d.%02d C ext=%d st=%d\n",
+		    soc_raw, b.percent_hundredths / 100, b.percent_hundredths % 100,
+		    b.voltage_uv / 1000, b.current_ua / 1000,
+		    b.temperature_hundredths / 100, (b.temperature_hundredths < 0 ? -b.temperature_hundredths : b.temperature_hundredths) % 100,
+		    b.external, b.status);
+	}
+	hakios_battery_report(&b);
+}
+
+static void
+pmi8998_fg_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	for (;;) {
+		pmi8998_fg_poll();
+		delay_for_interval(5000, NSEC_PER_MSEC);
+	}
+}
+
 void
 hakios_battery_init(void)
 {
@@ -468,22 +575,34 @@ hakios_battery_init(void)
 	vm_offset_t page;
 	thread_t thread;
 
-	if (!hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) return;
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
 	PE_parse_boot_argn("battery_shown", &battery_shown_override, sizeof(battery_shown_override));
 	/* battery_shared_pa=ADDRESS: the page the loader shares the charger's state in (the loader gives it) */
-	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
+	if (hakios_board_has(HAKIOS_HAS_BATTERY_UEFI) &&
+	    PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) && shared_pa != 0) {
+		page = ml_io_map((vm_offset_t)(shared_pa & ~(LOADER_PAGE_SIZE - 1)), LOADER_PAGE_SIZE);
+		shared_battery = (volatile struct loader_battery *)(page + (shared_pa & (LOADER_PAGE_SIZE - 1)));
+		if (shared_battery->magic != LOADER_BATTERY_MAGIC || shared_battery->version != LOADER_BATTERY_VERSION ||
+		    shared_battery->size < sizeof(struct loader_battery)) {
+			printf("battery: bad xnuloader cache at %#llx (magic %#llx version %u size %u)\n", shared_pa,
+			    shared_battery->magic, shared_battery->version, shared_battery->size);
+			return;
+		}
+		printf("battery: Qualcomm UEFI cache at pa %#llx; polling every 5 seconds\n", shared_pa);
+		if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+		return;
+	}
+	if (hakios_spmi_map(&fg_arb) &&
+	    fg_find_channel(&fg_arb, FG_BATT_SOC_PERIPH, &fg_soc_chan) &&
+	    fg_find_channel(&fg_arb, FG_BATT_INFO_PERIPH, &fg_info_chan)) {
+		fg_has_chgr = fg_find_channel(&fg_arb, SMB2_CHGR_PERIPH, &fg_chgr_chan);
+		fg_has_usbin = fg_find_channel(&fg_arb, SMB2_USBIN_PERIPH, &fg_usbin_chan);
+		printf("battery: PMI8998 fuel gauge on SPMI (soc ch %u, info ch %u); polling every 5 seconds\n",
+		    fg_soc_chan, fg_info_chan);
+		if (kernel_thread_start(pmi8998_fg_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+		return;
+	}
+	if (hakios_board_has(HAKIOS_HAS_BATTERY_UEFI)) {
 		printf("battery: xnuloader did not provide battery_shared_pa\n");
-		return;
 	}
-	page = ml_io_map((vm_offset_t)(shared_pa & ~(LOADER_PAGE_SIZE - 1)), LOADER_PAGE_SIZE);
-	shared_battery = (volatile struct loader_battery *)(page + (shared_pa & (LOADER_PAGE_SIZE - 1)));
-	if (shared_battery->magic != LOADER_BATTERY_MAGIC || shared_battery->version != LOADER_BATTERY_VERSION ||
-	    shared_battery->size < sizeof(struct loader_battery)) {
-		printf("battery: bad xnuloader cache at %#llx (magic %#llx version %u size %u)\n", shared_pa,
-		    shared_battery->magic, shared_battery->version, shared_battery->size);
-		return;
-	}
-	printf("battery: Qualcomm UEFI cache at pa %#llx; polling every 5 seconds\n", shared_pa);
-	if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }

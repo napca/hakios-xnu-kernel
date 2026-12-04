@@ -43,7 +43,13 @@ LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
 $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
 for prog in init stage0 child var_store; do
-	$CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+	if [ -x "${DARWIN_LD:-}" ]; then
+		$CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+	else
+		$CC -I"$RN/../lib/libmini" $LD -Wl,-no_adhoc_codesign -Wl,-no_fixup_chains -o "$OBJ/$prog.lld" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+		python3 "$RN/../kernel/host/llvm/place-kernel.py" --program "$OBJ/$prog.lld" "$OBJ/$prog"
+		rm -f "$OBJ/$prog.lld"
+	fi
 done
 # what the default job list asks the network (net_test waitaddr), as the libraries are: arm64e, pacstrip
 $DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ/net_test" "$US/src/net_test.m"

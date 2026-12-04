@@ -8,6 +8,7 @@ struct platform {
 	uint64_t gic_dist, gic_redist;   /* GICv3 */
 	uint64_t gic_redist_size;        /* the redistributors' region, 0 = 1 MB (8 GICv3 frames of 128 KB) */
 	uint64_t gic_redist_stride;      /* the distance between redistributors, 0 = as GICR_TYPER says */
+	uint32_t vtimer_intid;           /* EL1 virtual timer PPI INTID (16..31), 0 = 27 */
 	uint64_t uart;                   /* PL011, 0 if none */
 	uint64_t ufs;                    /* the UFS host controller's registers, 0 if the SoC file does not say */
 	int psci_hvc;                    /* the firmware's power interface is called with HVC, not SMC */

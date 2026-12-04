@@ -26,6 +26,8 @@ int ufshc_switch_in(bool prove);
 int ufshc_switch_out(const char *why);
 bool ufshc_list_in(void);
 int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
+void ufshc_allow_oops_write(uint8_t lun, uint64_t start_lba, uint64_t blocks);
+int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
 void ufshc_report(const char *when);
 void hakios_ufs_quiesce(void);
 

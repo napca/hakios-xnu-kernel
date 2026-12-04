@@ -152,6 +152,23 @@ hm_print(const char *fmt, ...)
 		}
 		hm_print_fd = fd;
 		(void)!write(fd, line, strlen(line));
+		{
+			static io_connect_t bgpu_conn = IO_OBJECT_NULL;
+			static int bgpu_tried = 0;
+			if (!bgpu_tried) {
+				bgpu_tried = 1;
+				io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+				if (svc != IO_OBJECT_NULL) {
+					IOServiceOpen(svc, mach_task_self(), 0, &bgpu_conn);
+					IOObjectRelease(svc);
+				}
+			}
+			if (bgpu_conn != IO_OBJECT_NULL) {
+				size_t len = strlen(line);
+				if (len > 511) len = 511;
+				IOConnectCallMethod(bgpu_conn, 99, NULL, 0, line, len + 1, NULL, NULL, NULL, NULL);
+			}
+		}
 	}
 }
 

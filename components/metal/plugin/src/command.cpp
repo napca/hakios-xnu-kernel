@@ -706,7 +706,7 @@ std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave
     if (privatePerFiber_[l] < bytes) {
         uint32_t perFiber = 512;
         while (perFiber < bytes) perFiber *= 2;
-        const uint64_t perSp = (uint64_t(perFiber) * kFibersPerSp + 4095) & ~uint64_t(4095);
+        const uint64_t perSp = (uint64_t(perFiber) * a6xx::fibersPerSp() + 4095) & ~uint64_t(4095);
         std::shared_ptr<Buffer> b = newBuffer(gpu_, perSp * kSpCores, why);
         if (b == nullptr) return nullptr;
         private_[l].push_back(std::move(b));
@@ -715,7 +715,7 @@ std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave
     const uint32_t perFiber = privatePerFiber_[l];
     out->address = private_[l].back()->gpuAddress();
     out->perFiber = perFiber;
-    out->perSp = uint32_t((uint64_t(perFiber) * kFibersPerSp + 4095) & ~uint64_t(4095));
+    out->perSp = uint32_t((uint64_t(perFiber) * a6xx::fibersPerSp() + 4095) & ~uint64_t(4095));
     out->perWave = perWave;
     return private_[l].back();
 }

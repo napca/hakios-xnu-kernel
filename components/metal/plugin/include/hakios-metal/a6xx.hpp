@@ -28,6 +28,7 @@ namespace hakios::metal::a6xx {
 // speedbin of the A635) is a6xx_base + a6xx_gen4 with num_ccu = 2.
 
 inline constexpr uint32_t kChipId = 0x06030500;             // not-in-headers: freedreno_devices.py GPUId(chip_id=0x..06030500)
+inline constexpr uint32_t kChipIdA630 = 0x06030001;         // not-in-headers: freedreno_devices.py GPUId(630)
 inline constexpr bool kHasLpac = true;                       // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
 inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
 // CP_LOAD_STATE6_0_NUM_UNIT for a shader (ST6_SHADER) is capped at this many instruction groups: Mesa's comment says
@@ -38,6 +39,15 @@ inline constexpr uint32_t kNumSpCores = 2;                   // not-in-headers: 
 inline constexpr uint32_t kCsSharedMemSize = 32 * 1024;      // not-in-headers: freedreno_devices.py, the A635 entry (cs_shared_mem_size)
 inline constexpr uint32_t kThreadsizeBase = 64;              // not-in-headers: freedreno_devices.py A6xxGPUInfo default threadsize_base
 inline constexpr uint32_t kMaxWaves = 16;                    // not-in-headers: freedreno_devices.py A6xxGPUInfo default max_waves
+
+inline uint32_t gActiveChipId = kChipId;
+inline uint32_t activeChipId() { return gActiveChipId; }
+inline void setActiveChipId(uint32_t chipId) { gActiveChipId = chipId; }
+inline bool isA630() { return (gActiveChipId & 0xffff0000u) == 0x06030000u && (gActiveChipId & 0xff00u) == 0u; }
+inline uint32_t instrCacheSize() { return isA630() ? 64u : kInstrCacheSize; }
+inline uint32_t fibersPerSp() { return isA630() ? (128u * 16u) : kFibersPerSp; }
+inline bool hasLpac() { return !isA630() && kHasLpac; }
+inline uint32_t gmemBytes() { return isA630() ? (1024u * 1024u) : (512u * 1024u); }
 inline constexpr uint32_t kWaveGranularity = 2;              // not-in-headers: freedreno_devices.py, the A635 entry (wave_granularity)
 // ir3's "no register": regid(63, 0) = 63 << 2 | 0. The *CONSTID / *REGID fields take it for a value the shader does
 // not read (the work group size and offset constants, the linear local id), and it is what Mesa writes there.
@@ -1708,6 +1718,26 @@ inline constexpr RegWrite kStaticState[] = {
     {REG_A6XX_VFD_MODE_CNTL, A6XX_VFD_MODE_CNTL_RENDER_MODE(RENDERING_PASS)},
     {REG_A6XX_VFD_MULTIVIEW_CNTL, 0},
 };
+
+inline uint32_t staticRegValue(const RegWrite& w) {
+    if (!isA630()) return w.value;
+    switch (w.reg) {
+    case REG_A6XX_SP_DBG_ECO_CNTL: return 0x0u;
+    case REG_A6XX_TPL1_DBG_ECO_CNTL: return 0x00108000u;
+    case REG_A6XX_VPC_DBG_ECO_CNTL: return 0x0u;
+    case REG_A6XX_GRAS_DBG_ECO_CNTL: return 0x00000880u;
+    case REG_A6XX_HLSQ_DBG_ECO_CNTL: return 0x00080000u;
+    case REG_A6XX_SP_CHICKEN_BITS: return 0x00001430u;
+    case REG_A6XX_UCHE_UNKNOWN_0E12: return 0x10000001u;
+    case REG_A6XX_UCHE_CLIENT_PF: return 0x00000004u;
+    case REG_A6XX_RB_UNKNOWN_8E01: return 0x00000001u;
+    default: return w.value;
+    }
+}
+
+inline uint32_t gmemCcuColorOffset() {
+    return gmemBytes() - kNumCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
+}
 // after CP_SET_DRAW_STATE (GRAS_LRZ_CNTL and RB_LRZ_CNTL are written twice, as Gallium does)
 inline constexpr RegWrite kStaticStateAfterDrawState[] = {
     {REG_A6XX_VPC_SO_STREAM_CNTL, 0},
@@ -4093,9 +4123,9 @@ constexpr uint32_t binControlGmem(bool lrzFeedback, uint32_t binw, uint32_t binh
 // own everything below it (tu_cmd_buffer.cc tu6_emit_ccu_cntl, gmem: ccu_offset_gmem = gmem - num_ccu * color cache /
 // fraction); depth cache unused (no depth attachment in a GMEM pass here). 0x3c400000 on this chip
 constexpr uint32_t kGmemCcuColorOffset = kGmemBytes - kNumCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
-constexpr uint32_t rbCcuCntlGmem() {
-    return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) | A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(kGmemCcuColorOffset >> 21) |
-           A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(kGmemCcuColorOffset & 0x1fffff);
+constexpr uint32_t rbCcuCntlGmem(uint32_t colorOffset = kGmemCcuColorOffset) {
+    return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) | A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(colorOffset >> 21) |
+           A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(colorOffset & 0x1fffff);
 }
 static_assert(rbCcuCntlGmem() == 0x3c400000, "the GMEM CCU layout turnip computes for this chip");
 

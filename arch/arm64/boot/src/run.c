@@ -111,6 +111,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			rd1_pa = res_pa;
 			rd1_size = res_size;
 		}
+	} else if (pi.ramdisk1_size != 0 && rd_size != 0) {
+		rd1_pa = rd_pa + rd_size;
+		rd1_size = (pi.ramdisk1_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	}
 	/* everything up to topOfKernelData is the kernel's static region: it must cover both images */
 	uint64_t dt_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
@@ -143,7 +146,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("ramdisk at pa %x size %x\n", rd_pa, rd_size);
 	}
 	if (rd1_size != 0) {
-		print("resident image at pa %x size %x: it is the root (md0), the payload ramdisk is md1\n", rd1_pa, rd1_size);
+		if (resident_rd_size != 0) {
+			print("resident image at pa %x size %x: it is the root (md0), the payload ramdisk is md1\n", rd1_pa, rd1_size);
+		} else {
+			memset((void *)rd1_pa, 0, rd1_size);
+			memcpy((void *)rd1_pa, pi.ramdisk1, pi.ramdisk1_size);
+			print("ramdisk1 at pa %x size %x (md1)\n", rd1_pa, rd1_size);
+		}
 	}
 
 	/* "bootcpu=N" among the kernel's arguments: run it on core N (see run_on_other_cpu) */
@@ -410,9 +419,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * The iPhone's screen (identity.h, from its /product): what MobileGestalt answers "main screen scale" from,
 	 * and the size the kernel's display reports (MiniIOMobileFramebuffer), whatever the panel really is
 	 */
-	dt_prop_u32(&w, "display-scale", id.scale);
 	{
-		uint32_t size[2] = { id.width, id.height };
+		uint32_t w_px = SCREEN.width ? SCREEN.width : id.width;
+		uint32_t h_px = SCREEN.height ? SCREEN.height : id.height;
+		uint32_t scale = SCREEN.width ? (SCREEN.width >= 1080 ? 3 : 2) : id.scale;
+		uint32_t size[2] = { w_px, h_px };
+
+		dt_prop_u32(&w, "display-scale", scale);
 		dt_prop(&w, "display-size", size, sizeof(size));
 	}
 	dt_prop_u32(&w, "display-rotation", 0);
@@ -474,11 +487,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * small one is the second disk.
 	 */
 	if (rd_size != 0 || rd1_size != 0) {
-		uint64_t first[2] = { rd1_size != 0 ? rd1_pa : rd_pa, rd1_size != 0 ? rd1_size : rd_size };
+		int swap = (rd1_size != 0 && resident_rd_size != 0);
+		uint64_t first[2] = { swap ? rd1_pa : rd_pa, swap ? rd1_size : rd_size };
 		dt_prop(&w, "RAMDisk", first, sizeof(first));
 	}
 	if (rd_size != 0 && rd1_size != 0) {
-		uint64_t second[2] = { rd_pa, rd_size };
+		int swap = (resident_rd_size != 0);
+		uint64_t second[2] = { swap ? rd_pa : rd1_pa, swap ? rd_size : rd1_size };
 		dt_prop(&w, "RAMDisk1", second, sizeof(second));
 	}
 	dt_end(&w);
@@ -632,6 +647,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
 	if (plat->gic_redist_stride != 0) {
 		dt_prop_u64(&w, "redistributor-stride", plat->gic_redist_stride);
+	}
+	if (plat->vtimer_intid != 0) {
+		dt_prop_u32(&w, "vtimer-intid", plat->vtimer_intid);
 	}
 	dt_end(&w);
 	if (plat->uart != 0) {

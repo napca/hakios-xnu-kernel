@@ -65,6 +65,7 @@ enum {
 	                                         * board lists one of the two */
 	HAKIOS_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
+	HAKIOS_HAS_TOUCH_NOVATEK   = 1u << 22,  /* a Novatek NT36xxx controller on I2C, wired as touch-i2c { } says (board/novatek_ts.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -73,6 +74,7 @@ enum {
 	HAKIOS_BACKLIGHT_NONE = 0,
 	HAKIOS_BACKLIGHT_DCS  = 1,              /* MIPI DCS 0x51 through the SoC's DSI controller */
 	HAKIOS_BACKLIGHT_SOFT = 2,              /* the display driver darkens the picture */
+	HAKIOS_BACKLIGHT_WLED = 3,              /* PMI8998 WLED sink over SPMI */
 };
 
 /* how a camera sensor's supply is switched (board: sensor@N { } vana, vdig, vio) */
@@ -314,6 +316,7 @@ struct hakios_board {
 	 * the same from the same file, and the partition's GUIDs besides.)
 	 */
 	struct {
+		uint64_t ufs_hc;
 		uint64_t first_lba, blocks, write_first;
 	} storage;
 

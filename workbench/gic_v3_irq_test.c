@@ -140,6 +140,8 @@ static uint64_t gicr_mem[FRAMES * 0x20000 / 8];
 static uint64_t dt_reg[4] = { GICD_PHYS, sizeof(gicd_mem), GICR_PHYS, sizeof(gicr_mem) };
 static uint64_t dt_stride;
 static bool dt_has_stride;
+static uint32_t dt_vtimer;
+static bool dt_has_vtimer;
 
 static vm_offset_t
 ml_io_map(uint64_t phys, uint64_t size)
@@ -175,6 +177,11 @@ dt_property(const DTEntry entry, const char *name, void const **value, unsigned 
 	if (strcmp(name, "redistributor-stride") == 0 && dt_has_stride) {
 		*value = &dt_stride;
 		*size = sizeof(dt_stride);
+		return kSuccess;
+	}
+	if (strcmp(name, "vtimer-intid") == 0 && dt_has_vtimer) {
+		*value = &dt_vtimer;
+		*size = sizeof(dt_vtimer);
 		return kSuccess;
 	}
 	return kError;
@@ -341,6 +348,22 @@ distributor_too_small(void)
 	CHECK(gicd_base == 0, "nothing mapped");
 }
 
+/* vtimer-intid overrides the default virtual timer PPI (e.g. SDM845 PPI 3 -> INTID 19) */
+static void
+vtimer_intid_override(void)
+{
+	controller(0x1f);
+	dt_has_vtimer = true;
+	dt_vtimer = 19;
+	CHECK(init(), "bring-up panicked: %s", panic_text);
+	CHECK((reg32(gicr_mem, 0x20000 + GICR_ISENABLER0) & ((1u << 19) | (1u << 27))) == (1u << 19),
+	    "INTID 19 enabled and 27 not: 0x%x", reg32(gicr_mem, 0x20000 + GICR_ISENABLER0));
+	iar_queue[iar_count++] = 19;
+	take_interrupts();
+	CHECK(timer_ticks == 1 && written("ICC_EOIR1_EL1", 19), "INTID 19 delivered as virtual timer");
+	CHECK(gic_unhandled_count == 0, "not treated as unhandled");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -348,6 +371,7 @@ main(int argc, char **argv)
 		{ "espi_ended", espi_ended }, { "lpi_ended", lpi_ended }, { "special_not_ended", special_not_ended },
 		{ "restart_after_shutdown", restart_after_shutdown }, { "bad_stride_refused", bad_stride_refused },
 		{ "stride_past_the_end", stride_past_the_end }, { "distributor_too_small", distributor_too_small },
+		{ "vtimer_intid_override", vtimer_intid_override },
 	};
 
 	if (argc < 2) {

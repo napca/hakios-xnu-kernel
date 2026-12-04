@@ -43,6 +43,12 @@
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
 #include <sys/buf.h>
+#include <sys/msgbuf.h>
+
+static uint8_t ufs_oops_unit;
+static uint64_t ufs_oops_lba;
+static void ufs_oops_thread(__unused void *parameter, __unused wait_result_t result);
+static void ufs_start_oops_log(void);
 #include <sys/conf.h>
 #include <sys/disk.h>
 #include <sys/errno.h>
@@ -145,6 +151,7 @@ _Static_assert(__builtin_offsetof(struct loader_block, ask) == 128,
 #define UFS_TIMEOUT_MS     20000        /* core 0 answers in well under a second; this is for a dead loader */
 
 static volatile struct loader_block *ufs_page;
+static struct loader_block_part ufs_local_parts[BLOCK_MAX_PARTS];
 static uint8_t *ufs_buffer;             /* the loader's data buffer: filled by it for a read, here for a write */
 static uint32_t ufs_buffer_size, ufs_parts, ufs_seq;
 static volatile bool ufs_closing;      /* the run is ending: nothing more is asked of the loader */
@@ -503,7 +510,7 @@ hakios_ufs_report(const char *when)
 static uint64_t
 ufs_part_bytes(uint32_t part)
 {
-	return ufs_page->part[part].blocks * ufs_page->part[part].block_size;
+	return ufs_local_parts[part].blocks * ufs_local_parts[part].block_size;
 }
 
 /*
@@ -603,8 +610,8 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 
 	if (ufs_native_on && ufs_lun[part] != 0xff) {
 		error = ufs_read_native(part, offset, dst, len);
-		if (error == 0) {
-			return 0;
+		if (error == 0 || ufs_page == NULL) {
+			return error;
 		}
 		if (!ufs_write_busy) {
 			/* (with the list out for a write of ours, not broken: this read just goes the other way) */
@@ -612,10 +619,13 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 				ufs_native_on = false;
 				ufs_native_fallbacks++;
 				printf("ufs: %s: bytes %llu..%llu: this kernel's own read failed (%d); through the loader from now on\n",
-				    ufs_page->part[part].name, offset, offset + len - 1, error);
+				    ufs_local_parts[part].name, offset, offset + len - 1, error);
 			}
 			ufs_native_out("a read failed");
 		}
+	}
+	if (ufs_page == NULL) {
+		return ENXIO;
 	}
 	error = ufs_read_mailbox(part, offset, dst, len);
 	if (error != 0 && ufs_lun[part] != 0xff && ufshc_list_in()) {
@@ -725,7 +735,7 @@ ufs_write_restore(void)
 static int
 ufs_open(dev_t dev, int flags, __unused int devtype, __unused proc_t p)
 {
-	if (!ufs_ready || (uint32_t)minor(dev) >= ufs_parts || (ufs_page->part[minor(dev)].flags & BLOCK_PART_UNIT)) {
+	if (!ufs_ready || (uint32_t)minor(dev) >= ufs_parts || (ufs_local_parts[minor(dev)].flags & BLOCK_PART_UNIT)) {
 		return ENXIO;
 	}
 	if (flags & FWRITE) {
@@ -886,7 +896,7 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 	if (!ufs_ready || part >= ufs_parts) {
 		return ENXIO;
 	}
-	native = ufs_page->part[part].block_size;
+	native = ufs_local_parts[part].block_size;
 	switch (cmd) {
 	case DKIOCGETBLOCKSIZE:
 		*(uint32_t *)data = ufs_bsize[part];
@@ -1213,7 +1223,7 @@ static uint32_t
 ufs_entry(const char *name)
 {
 	for (uint32_t i = 0; i < ufs_parts; i++) {
-		if (strcmp((const char *)ufs_page->part[i].name, name) == 0) {
+		if (strcmp((const char *)ufs_local_parts[i].name, name) == 0) {
 			return i;
 		}
 	}
@@ -1230,7 +1240,7 @@ hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint6
 {
 	uint32_t part;
 
-	if (ufs_page == NULL) {
+	if (!ufs_ready) {
 		return ENXIO;
 	}
 	part = ufs_entry(name);
@@ -1634,6 +1644,137 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_fallbacks, CTLFLAG_RD | CTLFLAG_L
 
 /* ---- bringing it up ---- */
 
+static bool
+ufs_register_nodes(uint32_t *made_out)
+{
+	uint32_t made = 0;
+
+	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
+	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
+	if (ufs_cmajor < 0) {
+		printf("ufs: no device numbers to be had\n");
+		return false;
+	}
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		char name[48];
+
+		ufs_bsize[i] = ufs_local_parts[i].block_size;
+		if (ufs_local_parts[i].flags & BLOCK_PART_UNIT) {
+			continue;               /* the units are for this kernel's own driver to be checked against */
+		}
+		snprintf(name, sizeof(name), "ufs_%s", ufs_local_parts[i].name);
+		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
+			printf("ufs: no node for %s (the same name twice?)\n", name);
+			continue;
+		}
+		snprintf(name, sizeof(name), "rufs_%s", ufs_local_parts[i].name);
+		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
+		made++;
+	}
+	*made_out = made;
+	return true;
+}
+
+static void
+ufs_init_standalone(uint32_t mode)
+{
+	struct ufshc_loader offer = { .hc_pa = hakios_board()->storage.ufs_hc };
+	uint8_t *gpt = NULL, *entries = NULL;
+	uint64_t entry_lba;
+	uint32_t num_entries, entry_size, entries_bytes, made = 0;
+
+	if (offer.hc_pa == 0) {
+		return;
+	}
+	memset(ufs_lun, 0xff, sizeof(ufs_lun));
+	if (!ufshc_probe(&offer, mode == 2) || mode == 2) {
+		return;
+	}
+	ufshc_set_luns(1u << 0);
+	if (ufs_native_in(true) != 0) {
+		return;
+	}
+	gpt = kalloc_data(4096, Z_WAITOK);
+	if (gpt == NULL || ufshc_read(0, 4096, gpt, 4096) != 0 || memcmp(gpt, "EFI PART", 8) != 0) {
+		printf("ufs: native: LUN 0 has no GPT header\n");
+		goto out;
+	}
+	memcpy(&entry_lba, gpt + 72, sizeof(entry_lba));
+	memcpy(&num_entries, gpt + 80, sizeof(num_entries));
+	memcpy(&entry_size, gpt + 84, sizeof(entry_size));
+	if (entry_size < 128 || num_entries == 0 || num_entries > 256) {
+		printf("ufs: native: unexpected GPT layout (%u entries of %u bytes)\n", num_entries, entry_size);
+		goto out;
+	}
+	entries_bytes = ((num_entries * entry_size) + 4095u) & ~4095u;
+	entries = kalloc_data(entries_bytes, Z_WAITOK);
+	if (entries == NULL || ufshc_read(0, entry_lba * 4096, entries, entries_bytes) != 0) {
+		printf("ufs: native: could not read GPT entries on LUN 0\n");
+		goto out;
+	}
+	ufs_parts = 0;
+	for (uint32_t i = 0; i < num_entries && ufs_parts < BLOCK_MAX_PARTS; i++) {
+		const uint8_t *e = entries + i * entry_size;
+		uint64_t first_lba, last_lba;
+		bool empty = true;
+		char name[36];
+		uint32_t n = 0;
+
+		for (uint32_t b = 0; b < 16; b++) {
+			if (e[b] != 0) {
+				empty = false;
+				break;
+			}
+		}
+		if (empty) {
+			continue;
+		}
+		memcpy(&first_lba, e + 32, sizeof(first_lba));
+		memcpy(&last_lba, e + 40, sizeof(last_lba));
+		if (last_lba < first_lba) {
+			continue;
+		}
+		for (uint32_t c = 0; c < 36 && n < sizeof(name) - 1; c++) {
+			uint16_t ch = (uint16_t)e[56 + c * 2] | ((uint16_t)e[56 + c * 2 + 1] << 8);
+			if (ch == 0) {
+				break;
+			}
+			name[n++] = (ch < 0x80) ? (char)ch : '?';
+		}
+		name[n] = 0;
+		if (n == 0) {
+			continue;
+		}
+		memset(&ufs_local_parts[ufs_parts], 0, sizeof(ufs_local_parts[ufs_parts]));
+		strlcpy(ufs_local_parts[ufs_parts].name, name, sizeof(ufs_local_parts[ufs_parts].name));
+		ufs_local_parts[ufs_parts].unit = 0;
+		ufs_local_parts[ufs_parts].block_size = 4096;
+		ufs_local_parts[ufs_parts].start_lba = first_lba;
+		ufs_local_parts[ufs_parts].blocks = last_lba - first_lba + 1;
+		ufs_lun[ufs_parts] = 0;
+		ufs_lun_offset[ufs_parts] = first_lba * 4096;
+		ufs_parts++;
+	}
+	ufs_buffer_size = 256 * 1024;
+	if (!ufs_register_nodes(&made)) {
+		goto out;
+	}
+	ufs_native_luns = 1;
+	ufs_native_mapped = true;
+	ufs_native_on = true;
+	ufs_ready = true;
+	printf("ufs: %u LUN 0 partitions as /dev/ufs_NAME and /dev/rufs_NAME (standalone native UFS)\n", made);
+	ufs_workers_start();
+	ufs_start_oops_log();
+out:
+	if (entries != NULL) {
+		kfree_data(entries, entries_bytes);
+	}
+	if (gpt != NULL) {
+		kfree_data(gpt, 4096);
+	}
+}
+
 void
 hakios_ufs_init(void)
 {
@@ -1642,7 +1783,10 @@ hakios_ufs_init(void)
 	vm_offset_t base;
 
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
-		return;                 /* the loader was not asked for ufs=2: there is nothing to read through */
+		if (PE_parse_boot_argn("ufs_native", &check, sizeof(check)) && check != 0) {
+			ufs_init_standalone(check);
+		}
+		return;
 	}
 	base = ml_io_map_unmappable((vm_offset_t)(pa & ~(UFS_PAGE - 1)),
 	    ((pa & (UFS_PAGE - 1)) + sizeof(struct loader_block) + UFS_PAGE - 1) & ~(UFS_PAGE - 1), VM_WIMG_WCOMB);
@@ -1658,6 +1802,9 @@ hakios_ufs_init(void)
 		return;
 	}
 	ufs_parts = ufs_page->parts;
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		ufs_local_parts[i] = *(const struct loader_block_part *)&ufs_page->part[i];
+	}
 	ufs_buffer_size = ufs_page->buffer_size;
 	buffer_pa = ufs_page->buffer_pa;
 	ufs_buffer = (uint8_t *)(ml_io_map_unmappable((vm_offset_t)(buffer_pa & ~(UFS_PAGE - 1)),
@@ -1665,32 +1812,14 @@ hakios_ufs_init(void)
 	    (buffer_pa & (UFS_PAGE - 1)));
 	ufs_seq = ufs_page->answer.answered;      /* a loader that served an earlier kernel counts on from there */
 
-	ufs_bmajor = bdevsw_add(-1, &ufs_bdevsw);
-	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
-	if (ufs_cmajor < 0) {
-		printf("ufs: no device numbers to be had\n");
+	if (!ufs_register_nodes(&made)) {
 		return;
-	}
-	for (uint32_t i = 0; i < ufs_parts; i++) {
-		char name[48];
-
-		ufs_bsize[i] = ufs_page->part[i].block_size;
-		if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
-			continue;               /* the units are for this kernel's own driver to be checked against */
-		}
-		snprintf(name, sizeof(name), "ufs_%s", ufs_page->part[i].name);
-		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
-			printf("ufs: no node for %s (the same name twice?)\n", name);
-			continue;
-		}
-		snprintf(name, sizeof(name), "rufs_%s", ufs_page->part[i].name);
-		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
-		made++;
 	}
 	ufs_ready = true;
 	printf("ufs: %u partitions of the phone's storage as /dev/ufs_NAME and /dev/rufs_NAME, read only, "
 	    "through the loader's page at %llx and its %u KB buffer\n", made, pa, ufs_buffer_size >> 10);
 	ufs_workers_start();
+	ufs_start_oops_log();
 
 	/*
 	 * ufs_write=1: /dev/rufs_darwin takes writes, past the Darwin volume and the cryptexes. darwin
@@ -1797,6 +1926,7 @@ hakios_ufs_init(void)
 			}
 			printf("ufs: the partitions (LUN 0-%u) are read by this kernel's own UFS driver, its list in the "
 			    "controller (kern.hakios.ufs_native=0: through the loader)\n", ufs_native_luns - 1);
+			ufs_start_oops_log();
 		} else {
 			printf("ufs: this kernel's own UFS driver is not used: through the loader\n");
 		}
@@ -1829,6 +1959,101 @@ hakios_ufs_init(void)
  * is never in the middle of a read of the storage while this kernel takes the processors and the
  * interrupt controller away -- which, with the system volume read from the storage (DSU=2), it was.
  */
+static uint8_t ufs_oops_buf[256 * 1024];
+
+static void
+ufs_start_oops_log(void)
+{
+	uint32_t oops_on = 0;
+
+	if (!PE_parse_boot_argn("ufs_oops_log", &oops_on, sizeof(oops_on)) || oops_on != 1) {
+		return;
+	}
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		if (strncmp((const char *)ufs_local_parts[i].name, "oops", 5) == 0 &&
+		    !(ufs_local_parts[i].flags & BLOCK_PART_UNIT) &&
+		    ufs_local_parts[i].block_size == 4096 &&
+		    ufs_local_parts[i].blocks >= 64) {
+			thread_t ot;
+
+			ufs_oops_unit = ufs_local_parts[i].unit;
+			ufs_oops_lba = ufs_local_parts[i].start_lba;
+			ufshc_allow_oops_write(ufs_oops_unit, ufs_oops_lba, ufs_local_parts[i].blocks);
+			if (kernel_thread_start(ufs_oops_thread, NULL, &ot) == KERN_SUCCESS) {
+				thread_set_thread_name(ot, "oops_log");
+				thread_deallocate(ot);
+			}
+			printf("ufs: oops log enabled on LUN %u LBA %llu (%llu blocks)\n",
+			    ufs_oops_unit, ufs_oops_lba, ufs_local_parts[i].blocks);
+			return;
+		}
+	}
+}
+
+static void
+ufs_oops_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	int last_bufx = -1;
+	uint32_t ticks = 0;
+	bool saved_early1 = false, saved_early2 = false, saved_early3 = false;
+
+	for (;;) {
+		delay_for_interval(5000, NSEC_PER_MSEC);
+		ticks += 5;
+		if (!ufs_native_on || ufs_closing || msgbufp == NULL || msgbufp->msg_magic != MSG_MAGIC ||
+		    msgbufp->msg_bufc == NULL || msgbufp->msg_size <= 0) {
+			continue;
+		}
+		int bufx = msgbufp->msg_bufx;
+		int sz = msgbufp->msg_size;
+		if (bufx == last_bufx || bufx < 0 || bufx >= sz) {
+			continue;
+		}
+		last_bufx = bufx;
+		uint64_t cap = sizeof(ufs_oops_buf) - 16;
+		uint64_t len = 0;
+		/* Copy newest tail of ring buffer up to cap bytes. */
+		if ((uint64_t)sz <= cap) {
+			uint64_t tail = (uint64_t)(sz - bufx);
+			memcpy(ufs_oops_buf + 16, msgbufp->msg_bufc + bufx, (size_t)tail);
+			memcpy(ufs_oops_buf + 16 + tail, msgbufp->msg_bufc, (size_t)bufx);
+			len = (uint64_t)sz;
+		} else if ((uint64_t)bufx >= cap) {
+			memcpy(ufs_oops_buf + 16, msgbufp->msg_bufc + (bufx - cap), (size_t)cap);
+			len = cap;
+		} else {
+			uint64_t head = cap - (uint64_t)bufx;
+			memcpy(ufs_oops_buf + 16, msgbufp->msg_bufc + (sz - head), (size_t)head);
+			memcpy(ufs_oops_buf + 16 + head, msgbufp->msg_bufc, (size_t)bufx);
+			len = cap;
+		}
+		memcpy(ufs_oops_buf, "HLOG0001", 8);
+		memcpy(ufs_oops_buf + 8, &len, 8);
+		uint64_t write_len = (16 + len + 4095ULL) & ~4095ULL;
+		if (write_len > sizeof(ufs_oops_buf)) {
+			write_len = sizeof(ufs_oops_buf);
+		}
+		if (16 + len < write_len) {
+			bzero(ufs_oops_buf + 16 + len, (size_t)(write_len - (16 + len)));
+		}
+		lck_mtx_lock(&ufs_lock);
+		if (ufs_native_on && !ufs_closing) {
+			(void)ufshc_write(ufs_oops_unit, ufs_oops_lba * 4096ULL, ufs_oops_buf, write_len);
+			if (!saved_early1) {
+				saved_early1 = true;
+				(void)ufshc_write(ufs_oops_unit, (ufs_oops_lba + 256ULL) * 4096ULL, ufs_oops_buf, write_len);
+			} else if (!saved_early2 && ticks >= 25) {
+				saved_early2 = true;
+				(void)ufshc_write(ufs_oops_unit, (ufs_oops_lba + 512ULL) * 4096ULL, ufs_oops_buf, write_len);
+			} else if (!saved_early3 && ticks >= 60) {
+				saved_early3 = true;
+				(void)ufshc_write(ufs_oops_unit, (ufs_oops_lba + 768ULL) * 4096ULL, ufs_oops_buf, write_len);
+			}
+		}
+		lck_mtx_unlock(&ufs_lock);
+	}
+}
+
 void
 hakios_ufs_close(void)
 {

@@ -469,7 +469,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             if (staging == nullptr) return nullptr;
         }
         fd_dev_id id{};
-        id.chip_id = a6xx::kChipId;
+        id.chip_id = a6xx::activeChipId();
         const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
         fdl_layout l{};
         l.ubwc = true;
@@ -819,6 +819,18 @@ bool Texture::readSlices(uint32_t level, uint32_t x, uint32_t y, uint32_t z, uin
     return true;
 }
 
+static uint32_t a8SampledWord(uint32_t dword0, const FormatInfo* info) {
+    using namespace a6xx;
+    if (!isA630() || info->format != PixelFormat::kA8Unorm) return dword0;
+    // A630 TP mis-samples FMT6_A8_UNORM; sample as FMT6_8_UNORM with (0, 0, 0, x).
+    const uint32_t mask = A6XX_TEX_CONST_0_FMT__MASK | A6XX_TEX_CONST_0_SWIZ_X__MASK |
+                          A6XX_TEX_CONST_0_SWIZ_Y__MASK | A6XX_TEX_CONST_0_SWIZ_Z__MASK |
+                          A6XX_TEX_CONST_0_SWIZ_W__MASK;
+    return (dword0 & ~mask) | A6XX_TEX_CONST_0_FMT(FMT6_8_UNORM) | A6XX_TEX_CONST_0_SWIZ_X(A6XX_TEX_ZERO) |
+           A6XX_TEX_CONST_0_SWIZ_Y(A6XX_TEX_ZERO) | A6XX_TEX_CONST_0_SWIZ_Z(A6XX_TEX_ZERO) |
+           A6XX_TEX_CONST_0_SWIZ_W(A6XX_TEX_X);
+}
+
 a6xx::TexConst Texture::sampledDescriptor() const {
     // PITCHALIGN = log2(pitch alignment / 64) = log2(cpp) for the pitch texturePitch chose (fd6_layout.c:194-201, fd6_view.c:244);
     // a surface's rows carry the alignment their pitch has, wrapSurface worked it out
@@ -883,7 +895,7 @@ a6xx::TexConst Texture::sampledDescriptor() const {
         d.dword[7] = uint32_t(chroma);
         d.dword[8] = uint32_t(chroma >> 32);
     }
-    d.dword[0] = swizzleWord(d.dword[0]);
+    d.dword[0] = swizzleWord(a8SampledWord(d.dword[0], info_));
     return d;
 }
 
@@ -894,7 +906,7 @@ a6xx::TexConst Texture::levelDescriptor(uint32_t level) const {
     const TextureLevel L = this->level(level);
     a6xx::TexConst d = texture2d(levelAddress(level), L.width, L.height, uint32_t(L.pitch), pitchAlign_ != ~0u ? pitchAlign_ : log2u(info_->bytesPerPixel),
                                  info_->fmt6, info_->swap, info_->hasAlpha, info_->srgb);
-    d.dword[0] = swizzleWord(d.dword[0]);
+    d.dword[0] = swizzleWord(a8SampledWord(d.dword[0], info_));
     return d;
 }
 

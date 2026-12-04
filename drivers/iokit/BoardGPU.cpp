@@ -1822,6 +1822,13 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	IOReturn ret = kIOReturnSuccess;
 	uint64_t zero = 0, patience, waitBegan;
 
+	if (selector == 99 && args->structureInput != NULL && size > 0 && size <= 512 && fBuffers != NULL) {
+		char buf[513];
+		memcpy(buf, args->structureInput, size);
+		buf[size] = '\0';
+		printf("%s", buf);
+		return kIOReturnSuccess;
+	}
 	if (args->structureInput == NULL || size > sizeof(r) || fBuffers == NULL) {
 		return kIOReturnBadArgument;
 	}

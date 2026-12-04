@@ -88,6 +88,7 @@ static vm_offset_t gicd_base, gicr_base;
 #define GICD_TYPER_ESPI         (1u << 8)   /* extended SPIs, up to 32 * (ESPI_range [31:27] + 1) + 4095 */
 static uint32_t gic_intid_most = 1019;  /* the last INTID the distributor has, from GICD_TYPER */
 static uint32_t gic_espi_most;          /* ... and the last extended SPI; 0: it has none */
+static uint32_t gic_vtimer_intid = GIC_INTID_VTIMER; /* EL1 virtual timer PPI INTID (16..31) */
 static vm_size_t   gicr_size;
 static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
 
@@ -343,7 +344,7 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		}
 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
 
-		if (intid == GIC_INTID_VTIMER) {
+		if (intid == gic_vtimer_intid) {
 			/* same sequence as the FIQ path in sleh_fiq() */
 			getCpuDatap()->cpu_decrementer = -1; /* Large */
 			rtclock_intr(TRUE);
@@ -461,7 +462,7 @@ gic_v3_irq_cpu_init(void)
 {
 	int cpu = cpu_number();
 	vm_offset_t gicr;
-	uint32_t mine = 1u << GIC_INTID_VTIMER;
+	uint32_t mine;
 
 	/*
 	 * (the device tree's node is read once, by the boot processor; the rest is done every time a
@@ -507,6 +508,17 @@ gic_v3_irq_cpu_init(void)
 				    stride);
 			}
 		}
+		if (SecureDTGetProperty(entry, "vtimer-intid", &prop, &prop_size) == kSuccess &&
+		    prop_size >= sizeof(uint32_t)) {
+			uint32_t vtimer = *(uint32_t const *)prop;
+
+			if (vtimer >= 16 && vtimer < GIC_INTID_SPI_MIN) {
+				gic_vtimer_intid = vtimer;
+			} else {
+				kprintf("gic: vtimer-intid %u is not a PPI (16..31): using %u\n",
+				    vtimer, GIC_INTID_VTIMER);
+			}
+		}
 		if (gicd_base == 0 || gicr_base == 0) {
 			panic("gic: cannot map the distributor/redistributor");
 		}
@@ -543,6 +555,7 @@ gic_v3_irq_cpu_init(void)
 	 * kernel switched off in the middle of one (a return to the boot loader, started again
 	 * since) may still have it marked active, and would then never see another.
 	 */
+	mine = 0;
 	if (ml_get_cpu_count() > 1) {
 		uint32_t sgis = (1u << GIC_SGI_SIGNAL) | (1u << GIC_SGI_STOP);
 
@@ -554,9 +567,10 @@ gic_v3_irq_cpu_init(void)
 	}
 
 	/* Virtual timer PPI (and those): Group 1 (IRQ), default priority, enabled */
+	mine |= 1u << gic_vtimer_intid;
 	gic_write32(gicr + GICR_IGROUPR0, gic_read32(gicr + GICR_IGROUPR0) | mine);
 	gic_write32(gicr + GICR_IGRPMODR0, gic_read32(gicr + GICR_IGRPMODR0) & ~mine);
-	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_vtimer_intid)) = GIC_PRIORITY_DEFAULT;
 	gic_write32(gicr + GICR_ISENABLER0, mine);
 
 	/* Distributor: affinity routing, Group 1 enabled (normally already so) */
@@ -582,7 +596,7 @@ gic_v3_irq_cpu_init(void)
 
 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
-	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
+	    (void *)gicd_base, cpu, (void *)gicr, gic_vtimer_intid);
 }
 
 #endif /* GENERIC_GIC_V3_IRQ */

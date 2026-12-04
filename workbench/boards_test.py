@@ -803,7 +803,7 @@ class Generate(Sandbox):
                       '.unique = { 0xfd6854ad, 0x24aa, 0x4fc3, { 0x94, 0xfe, 0x29, 0x01, 0x16, 0x85, 0x8d, 0x68 } },', platforms)
         self.assertIn('.first_lba = 25374720ULL, .last_lba = 30617594ULL, .write_first = 2042368ULL }', platforms)
         # ... and the kernel has where it begins, how long it is and from where it may write: the same file
-        self.assertIn('.storage = { .first_lba = 25374720ULL, .blocks = 5242875ULL, .write_first = 2042368ULL },',
+        self.assertIn('.storage = { .ufs_hc = 0x0ULL, .first_lba = 25374720ULL, .blocks = 5242875ULL, .write_first = 2042368ULL },',
                       boards.table_text(socs, found))
         for right, wrong, said in (
                 ('type-guid = "7c3457ef-0000-11aa-aa11-00306543ecac";', 'type-guid = "7c3457ef000011aaaa1100306543ecac";',
