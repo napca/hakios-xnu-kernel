@@ -3692,8 +3692,10 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 {
 	if (gpu_profile == NULL) { return false; }
 	switch (which) {
-	case 0x01:                              /* GPU_ID: none, the chip ID says it */
 	case 0x06:                              /* GMEM_BASE */
+		*value = adreno_is_a630() ? 0x100000ull : 0;
+		return true;
+	case 0x01:                              /* GPU_ID: none, the chip ID says it */
 	case 0x08:                              /* PP_PGTABLE */
 	case 0x09:                              /* FAULTS */
 	case 0x0a:                              /* SUSPENDS */

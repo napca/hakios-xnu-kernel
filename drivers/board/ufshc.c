@@ -345,7 +345,6 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
  * above all. This is a second list, not a change of the first: hc_refusal is the read list as it was, and what
  * UEFI's slot 0 must hold is still judged by it alone.
  */
-static uint8_t hc_write_lun = 0xff;
 static uint64_t hc_write_first, hc_write_end;   /* the window: LBAs [first, end) of hc_write_lun; end 0: none */
 static uint64_t hc_writes, hc_write_bytes, hc_write_errors, hc_flushes, hc_write_wait_us;
 

@@ -48,6 +48,7 @@ inline uint32_t instrCacheSize() { return isA630() ? 64u : kInstrCacheSize; }
 inline uint32_t fibersPerSp() { return isA630() ? (128u * 16u) : kFibersPerSp; }
 inline bool hasLpac() { return !isA630() && kHasLpac; }
 inline uint32_t gmemBytes() { return isA630() ? (1024u * 1024u) : (512u * 1024u); }
+inline uint64_t gmemBase() { return isA630() ? 0x100000ull : 0ull; }
 inline constexpr uint32_t kWaveGranularity = 2;              // not-in-headers: freedreno_devices.py, the A635 entry (wave_granularity)
 // ir3's "no register": regid(63, 0) = 63 << 2 | 0. The *CONSTID / *REGID fields take it for a value the shader does
 // not read (the work group size and offset constants, the linear local id), and it is what Mesa writes there.
