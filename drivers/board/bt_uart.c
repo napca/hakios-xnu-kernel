@@ -1018,6 +1018,9 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				if (ways[w].flow) {
 					wr(SE(0x25c), 0);
 				}
+				for (unsigned cw = 0; cw < 50 && gpio_get(W->uart_pins[0]) != 0; cw++) {
+					sleep_ms(10);
+				}
 			}
 			if (!W->enable_ppid) {
 				hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");

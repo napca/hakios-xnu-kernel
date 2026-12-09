@@ -2239,24 +2239,29 @@ ufs_init_standalone(uint32_t mode)
 				    ufs_lun_offset[i] == UFS_DARWIN_FIRST * 4096 &&
 				    ufs_local_parts[i].blocks == UFS_DARWIN_BLOCKS &&
 				    ufs_local_parts[i].block_size == 4096 &&
-				    UFS_WRITE_FIRST < UFS_DARWIN_BLOCKS &&
-				    UFS_VAR_FIRST < UFS_DARWIN_BLOCKS) {
+				    UFS_WRITE_FIRST < UFS_DARWIN_BLOCKS) {
 					ufs_write_part = (int)i;
-					ufs_var_lun = ufs_lun[i];
-					ufs_var_lba = UFS_DARWIN_FIRST + UFS_VAR_FIRST;
-					ufs_var_native = ufshc_set_write_window(ufs_var_lun,
-					    UFS_DARWIN_FIRST + UFS_WRITE_FIRST,
-					    UFS_DARWIN_FIRST + UFS_DARWIN_BLOCKS) == 0;
-					(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK,
-					    UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");
-					(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR,
-					    UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var");
+					if (UFS_VAR_FIRST < UFS_DARWIN_BLOCKS) {
+						ufs_var_lun = ufs_lun[i];
+						ufs_var_lba = UFS_DARWIN_FIRST + UFS_VAR_FIRST;
+						ufs_var_native = ufshc_set_write_window(ufs_var_lun,
+						    UFS_DARWIN_FIRST + UFS_WRITE_FIRST,
+						    UFS_DARWIN_FIRST + UFS_DARWIN_BLOCKS) == 0;
+						(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK,
+						    UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");
+						(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR,
+						    UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var");
+						printf("ufs: /dev/ufs_darwin_var: the data volume, darwin's blocks %llu..%llu (%llu MB), written %s\n",
+						    UFS_VAR_FIRST, UFS_DARWIN_BLOCKS - 1, ufs_var_bytes() >> 20,
+						    ufs_var_native ? "by this kernel's own driver, into that window only" : "through the loader");
+					} else {
+						ufs_var_native = ufshc_set_write_window(ufs_lun[i],
+						    UFS_DARWIN_FIRST + UFS_WRITE_FIRST,
+						    UFS_DARWIN_FIRST + UFS_DARWIN_BLOCKS) == 0;
+					}
 					printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
 					    "everything else of the storage is read only\n",
 					    UFS_WRITE_FIRST, (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
-					printf("ufs: /dev/ufs_darwin_var: the data volume, darwin's blocks %llu..%llu (%llu MB), written %s\n",
-					    UFS_VAR_FIRST, UFS_DARWIN_BLOCKS - 1, ufs_var_bytes() >> 20,
-					    ufs_var_native ? "by this kernel's own driver, into that window only" : "through the loader");
 					break;
 				}
 			}
@@ -2548,8 +2553,8 @@ ufs_oops_thread(__unused void *parameter, __unused wait_result_t result)
 	bool saved_early1 = false, saved_early2 = false, saved_early3 = false;
 
 	for (;;) {
-		delay_for_interval(ticks < 10 ? 1000 : 5000, NSEC_PER_MSEC);
-		ticks += (ticks < 10 ? 1 : 5);
+		delay_for_interval(ticks < 30 ? 1000 : 5000, NSEC_PER_MSEC);
+		ticks += (ticks < 30 ? 1 : 5);
 		if (!ufs_native_on || ufs_closing || msgbufp == NULL || msgbufp->msg_magic != MSG_MAGIC ||
 		    msgbufp->msg_bufc == NULL || msgbufp->msg_size <= 0) {
 			continue;
