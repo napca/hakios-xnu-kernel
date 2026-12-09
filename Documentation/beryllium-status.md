@@ -9,10 +9,11 @@
 | Subsystem | Status | Notes |
 |---|---|---|
 | Boot / CPU / Clock / DDR | Working | `cpus=8 cpufreq=1 ddr=1`, `root_apfs=ufs_darwin` (`sda22`) |
-| Display / Touch / Buttons | Working | 1080×2246 DSI, Novatek `nt36672a`, power & volume keys |
+| Display / UI (iOS 27) | Partial | 1080×2246 DSI, **laggy UI on iOS 27** (Metal compositing overhead on Adreno 630) |
+| Touch / Buttons | Working | Novatek `nt36672a`, power & volume keys |
 | Brightness Slider | Working | PMI8998 WLED (`backlight=2 bl_backend=wled`) + `libhakios-brightness.dylib` |
-| GPU (Adreno 630) | Working | `gpu=1 gpu_va=1 gpu_keep=1 adreno_speed=4 metal_gmem_binning=1` (~60 FPS without `metal_fps`) |
-| Haptics | Working | PMI8998 SPMI `0x3c0` (`haptic=4`/`5`, 80 ms boot tap, 50 ms runtime PCM taps) |
+| GPU (Adreno 630) | Partial | `gpu=1 gpu_va=1 gpu_keep=1 adreno_speed=4 metal_gmem_binning=1` (renders, iOS 27 UI still laggy) |
+| Haptics | Not working | PMI8998 SPMI `0x3c0` (`haptic=4`/`5`) initializes in logs, but no physical vibration works on device |
 | Thermal / Battery | Working | `thermal=1 battery=1` |
 | UFS Persistence | Partial | Standalone `ufs_native=1` + dual write windows (`ufshc_allow_oops_write` + `ufshc_set_write_window` for `darwin` `sda22`); `var_store=1` registers and runs at shutdown |
 | Wi-Fi (WCN3990 `ath10k`) | Partial | `mi8rp_mss=4` and `mi8rp_mss=5` pass; `mi8rp_mss=6` panics early before 25 s oops flush |
