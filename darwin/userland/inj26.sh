@@ -94,7 +94,7 @@ $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
 # Weather's saved state written in the order it is read (WeatherCore's AppConfiguration and five pieces of
 # Weather's forecasts), so it reads back at launch with the city's sky (24B119 only: darwin/userland/inject_weather.c
 # checks every word first and leaves another build alone)

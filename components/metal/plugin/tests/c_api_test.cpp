@@ -646,6 +646,22 @@ TEST(c_api_program_and_draw) {
     // and with a viewport and a scissor given, the second triangle, a strip
     p = hakios_metal_program_new_bitcode(vsBc.data(), vsBc.size(), fsBc.data(), fsBc.size(), 70);
     CHECK(p != nullptr);
+    // Full-state diagnostic through the public API, immediate and deferred. Every draw must still complete.
+    for (int deferred : {0, 1}) {
+        hakios_metal_queue_set_deferred(q, deferred);
+        cb = hakios_metal_cb_new(q);
+        hakios_metal_cb_set_dedup_regs(cb, 0);
+        auto loaded = pass;
+        loaded.load_action = 1;
+        for (unsigned draw = 0; draw < 3; draw++)
+            CHECK_EQ(hakios_metal_cb_draw(cb, p, draw ? &loaded : &pass, nullptr, nullptr, 3, 0, 3, 1,
+                                        nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
+        hakios_metal_cb_commit(cb, nullptr, nullptr);
+        hakios_metal_cb_wait(cb);
+        CHECK(hakios_metal_cb_status(cb) == HAKIOS_METAL_COMPLETED);
+        hakios_metal_cb_free(cb);
+        hakios_metal_queue_set_deferred(q, 0);
+    }
     struct hakios_metal_viewport vp = {0, 0, 32, 64, 0, 1};
     struct hakios_metal_scissor sc = {0, 0, 32, 64};
     cb = hakios_metal_cb_new(q);

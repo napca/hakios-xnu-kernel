@@ -213,6 +213,7 @@ static int native_error = EIO, switch_in_error = EIO;
 bool ufshc_probe(const struct ufshc_loader *loader __unused, bool only __unused) { return false; }
 bool ufshc_available(void) { return false; }
 void ufshc_set_luns(uint32_t mask __unused) {}
+int ufshc_capacity(uint8_t lun __unused, uint64_t *blocks __unused, uint32_t *bs __unused) { return ENXIO; }
 static void (*while_switching_in)(void);       /* (what happens elsewhere while the list goes in, with the mailbox held) */
 int ufshc_switch_in(bool prove __unused) { switched_in++; if (while_switching_in != NULL) { while_switching_in(); } return switch_in_error; }
 int ufshc_switch_out(const char *why __unused) { switched_out++; return 0; }
@@ -235,8 +236,16 @@ void ufshc_report(const char *when __unused) {}
 int ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, uint32_t spin_us __unused) { return ufshc_read(lun, offset, dst, len); }
 /* the data volume's writes (ufs_write=1 with the native driver): no controller here, so nothing may be written */
 int ufshc_set_write_window(uint8_t lun __unused, uint64_t first __unused, uint64_t end __unused) { return ENXIO; }
-bool ufshc_can_write(void) { return false; }
-int ufshc_write(uint8_t lun __unused, uint64_t offset __unused, const uint8_t *src __unused, uint64_t len __unused) { return EROFS; }
+void ufshc_allow_oops_write(uint8_t lun __unused, uint64_t first __unused, uint64_t blocks __unused) {}
+static bool native_can_write;
+static int native_write_error;
+static unsigned native_write_calls;
+bool ufshc_can_write(void) { return native_can_write; }
+int ufshc_write(uint8_t lun __unused, uint64_t offset __unused, const uint8_t *src __unused, uint64_t len __unused)
+{
+	native_write_calls++;
+	return native_write_error;
+}
 int ufshc_flush(uint8_t lun __unused) { return 0; }
 /* Settings' disk0 (BoardMedia.cpp) and the data volume's last commit (fs/apfs/apfs_rw.c): neither is here */
 int hakios_media_publish(const char *bsd_name __unused, uint64_t bytes __unused, uint32_t block_size __unused, int major __unused, int minor __unused) { return 0; }
@@ -766,7 +775,8 @@ saver_is_asked(void)
 	 * answer. The wait ends when the saver answers, so only the part where it does not takes 400 ms. */
 	fake_delay_divisor = 1;
 	hakios_var_save_on_return();
-	CHECK(!logged("var_store:"), "no saver registered: nothing is asked, nothing waited for: %s", log_text);
+	CHECK(logged("var_store: return save skipped") && !logged("var_store: the run is ending"),
+	    "no saver registered: diagnostic only, nothing asked or waited for: %s", log_text);
 	CHECK(try_as_root("var_save", VAR_SAVE_DONE) == EINVAL, "done is an answer, not a thing to say unasked");
 	CHECK(try_as_root("var_save", VAR_SAVE_IDLE) == 0 && get("var_save") == VAR_SAVE_IDLE, "a saver registers");
 	pthread_create(&thread, NULL, saver, NULL);
@@ -864,7 +874,8 @@ off_without_the_loader(void)
 	CHECK(log_text[0] == 0 && fake_dev_open("rufs_darwin", FREAD) == -1, "no devices, nothing said: %s", log_text);
 	hakios_ufs_close();
 	hakios_var_save_on_return();
-	CHECK(log_text[0] == 0 && asked_n == 0, "nor on the way out: %s", log_text);
+	CHECK(logged("var_store: return save skipped") && asked_n == 0,
+	    "nor on the way out: diagnostic only: %s", log_text);
 }
 
 /* ---- the way between the loader and this kernel's own driver ------------------------------------------------ */
@@ -1075,10 +1086,37 @@ a_request_that_waits(void)
 	    sizeof(data)) && ufs_async == 0, "served at once, not queued");
 }
 
+/* Standalone mode has no loader page. Exercise the character-device entry,
+ * not just ufs_write(), including alignment before the native write refusal. */
+static void
+standalone_character_write(void)
+{
+	static uint8_t data[4096];
+	size_t done = 0;
+	loader("ufs_write=1");
+	hakios_ufs_init();
+	CHECK(try_as_root("var_busy", 1) == 0, "writer owns the claim");
+	ufs_page = NULL;
+	ufs_native_on = true;
+	CHECK(fake_dev_pwrite("rufs_darwin", data, 1000, AT(WRITE_FIRST), &done) == EINVAL && done == 0,
+	    "alignment checked without a loader page");
+	CHECK(fake_dev_pwrite("rufs_darwin", data, sizeof(data), AT(WRITE_FIRST), &done) == EROFS && done == 0,
+	    "native stub refuses cleanly, no null mailbox dereference");
+	native_can_write = true;
+	native_write_error = 0;
+	native_write_calls = 0;
+	ufs_lun[DARWIN] = 0;
+	ufs_lun_offset[DARWIN] = DARWIN_ON_ITS_UNIT;
+	CHECK(fake_dev_pwrite("rufs_darwin", data, sizeof(data), AT(WRITE_FIRST), &done) == 0 && done == sizeof(data) &&
+	    native_write_calls == 1,
+	    "standalone native character write reaches the controller without a loader page");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); unsigned cases; } scenarios[] = {
+		{ "standalone_character_write", standalone_character_write, 1 },
 		{ "partitions_listed", partitions_listed, 1 }, { "reads_any_alignment", reads_any_alignment, 1 },
 		{ "read_only_by_default", read_only_by_default, 1 }, { "writes_only_past_the_build", writes_only_past_the_build, 1 },
 		{ "long_write", long_write, 1 }, { "writer_claims_first", writer_claims_first, 1 },

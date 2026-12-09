@@ -99,4 +99,40 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t 
 	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
 }
 
+/*
+ * A packed split MDT as qcom_mdt_read_metadata() consumes it: phdr 0 describes the
+ * ELF header/table (not PT_LOAD), followed in this file by exactly one nonempty
+ * hash segment. The hash's p_offset is its location in the UNSPLIT image, often
+ * 0x1000, not its location in this packed .mdt. No padded/unsplit file or external
+ * hash-file fallback is supported here. This checks structure, not a signature.
+ */
+static inline bool
+mdt_split_metadata(const uint8_t *header, uint32_t count, uint64_t size, uint32_t *hashes)
+{
+	struct elf_segment first, segment;
+	uint32_t seen = 0, hash_size = 0;
+	uint64_t table_end = MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count;
+
+	*hashes = 0;
+	if (header == NULL || count == 0 || mdt_segment_count(header, size, count, size) != count) {
+		return false;
+	}
+	mdt_segment(header, 0, &first);
+	if (first.type == MDT_LOAD || MDT_HASH(first.flags) || first.offset != 0 || first.file_size != table_end) {
+		return false;
+	}
+	for (uint32_t i = 1; i < count; i++) {
+		mdt_segment(header, i, &segment);
+		if (MDT_HASH(segment.flags)) {
+			seen++;
+			hash_size = segment.file_size;
+		}
+	}
+	if (seen != 1 || hash_size == 0 || table_end + hash_size != size) {
+		return false;
+	}
+	*hashes = hash_size;
+	return true;
+}
+
 #endif /* HAKIOS_MDT_H */

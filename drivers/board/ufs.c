@@ -187,7 +187,7 @@ static uint64_t ufs_last_end;
 static uint8_t ufs_lun[BLOCK_MAX_PARTS];         /* 0xff: not known, read through the loader */
 static uint64_t ufs_lun_offset[BLOCK_MAX_PARTS];
 static bool ufs_native_mapped;
-static uint32_t ufs_native_luns;                /* how many units are mapped (LUN 0..n-1) */
+static uint32_t ufs_native_luns;                /* how many ordinary units are mapped (not necessarily contiguous) */
 static volatile bool ufs_native_on;
 static uint64_t ufs_native_fallbacks, ufs_mailbox_refused;
 
@@ -264,6 +264,8 @@ ufs_sysctl_var_save(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 	}
 	if (value == VAR_SAVE_IDLE && ufs_var_save != VAR_SAVE_WANTED) {
 		ufs_var_save = VAR_SAVE_IDLE;           /* a saver is there; it is the one that will be asked */
+		printf("var_store: saver registered (ready=%u write_part=%d native=%u)\n",
+		    ufs_ready, ufs_write_part, ufs_native_on);
 	} else if (value == VAR_SAVE_DONE && ufs_var_save == VAR_SAVE_WANTED) {
 		ufs_var_save = VAR_SAVE_DONE;           /* and it has finished: the way out may go on */
 	} else if (value == VAR_SAVE_NONE) {
@@ -503,7 +505,9 @@ hakios_ufs_report(const char *when)
 		return;
 	}
 	ufshc_report(when);
-	absolutetime_to_nanoseconds(ufs_page->answer.ticks, &loader_ns);
+	if (ufs_page != NULL) {
+		absolutetime_to_nanoseconds(ufs_page->answer.ticks, &loader_ns);
+	}
 	printf("ufs: %s: %llu requests (%llu of 4 KB or less, %llu to 64 KB, %llu more; %llu right after "
 	    "the one before), %llu errors, %llu bytes; waiting %llu ms, of it in ReadBlocks %llu ms; "
 	    "copying %llu ms\n", when, ufs_requests, ufs_small, ufs_medium, ufs_large, ufs_sequential,
@@ -584,6 +588,9 @@ ufs_read_mailbox(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 static int
 ufs_read_native(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 {
+	if (ufs_closing) {
+		return ufs_page != NULL ? EIO : ENXIO;
+	}
 	if (part >= ufs_parts || ufs_lun[part] == 0xff) {
 		return ENXIO;
 	}
@@ -620,6 +627,9 @@ ufs_read(uint32_t part, uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	int error;
 
+	if (ufs_closing) {
+		return ufs_page != NULL ? EIO : ENXIO;
+	}
 	if (ufs_native_on && ufs_lun[part] != 0xff) {
 		error = ufs_read_native(part, offset, dst, len);
 		if (error == 0 || ufs_page == NULL) {
@@ -673,7 +683,7 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 		ufs_write_refused++;
 		return EROFS;
 	}
-	nbs = ufs_page->part[part].block_size;
+	nbs = ufs_page != NULL ? ufs_page->part[part].block_size : ufs_local_parts[part].block_size;
 	if (len == 0 || offset % nbs != 0 || len % nbs != 0) {
 		return EINVAL;          /* whole blocks only: nothing is read before a write */
 	}
@@ -682,6 +692,20 @@ ufs_write(uint32_t part, uint64_t offset, const uint8_t *src, uint64_t len)
 		/* the Darwin volume, the cryptexes, and anything past the partition's end: never */
 		ufs_write_refused++;
 		return EROFS;
+	}
+	if (ufs_page == NULL) {
+		if (!ufs_native_on || !ufshc_can_write() || ufs_lun[part] == 0xff || ufs_lun_offset[part] % nbs != 0) {
+			ufs_write_refused++;
+			return EROFS;
+		}
+		error = ufshc_write(ufs_lun[part], ufs_lun_offset[part] + offset, src, len);
+		if (error == 0) {
+			ufs_writes++;
+			ufs_write_bytes += len;
+		} else {
+			ufs_write_errors++;
+		}
+		return error;
 	}
 	per = ufs_buffer_size / nbs;
 	lck_mtx_lock(&ufs_write_mtx);
@@ -981,6 +1005,9 @@ static int
 ufs_cclose(dev_t dev, int flags, int devtype, proc_t p)
 {
 	if (ufs_write_part >= 0 && (uint32_t)minor(dev) == (uint32_t)ufs_write_part) {
+		if (ufs_page == NULL && ufs_native_on && ufshc_can_write() && ufs_lun[ufs_write_part] != 0xff) {
+			(void)ufshc_flush(ufs_lun[ufs_write_part]);
+		}
 		ufs_write_restore();
 	}
 	return ufs_close(dev, flags, devtype, p);
@@ -1090,7 +1117,11 @@ static void
 ufs_workers_start(void)
 {
 	unsigned started = 0;
+	int32_t probe = 0;
 
+	if (PE_parse_boot_argn("firmware_probe", &probe, sizeof(probe)) && probe != 0) {
+		return;                            /* the diagnostic makes synchronous reads only */
+	}
 	PE_parse_boot_argn("ufs_workers", &ufs_workers, sizeof(ufs_workers));
 	for (uint32_t i = 0; i < ufs_workers && i < 16; i++) {
 		thread_t thread;
@@ -1258,7 +1289,7 @@ ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
 		ufs_write_refused++;
 		return EPERM;
 	}
-	nbs = ufs_page->part[part].block_size;
+	nbs = ufs_local_parts[part].block_size;
 	if (uio_offset(uio) < 0 || (uint64_t)uio_offset(uio) % nbs != 0 || (uint64_t)uio_resid(uio) % nbs != 0) {
 		return EINVAL;
 	}
@@ -1333,6 +1364,8 @@ hakios_var_save_on_return(void)
 	uint64_t waited = 0;
 
 	if (!ufs_ready || ufs_write_part < 0 || ufs_var_save != VAR_SAVE_IDLE) {
+		printf("var_store: return save skipped (ready=%u write_part=%d state=%d)\n",
+		    ufs_ready, ufs_write_part, ufs_var_save);
 		return;
 	}
 	PE_parse_boot_argn("var_save_ms", &ms, sizeof(ms));
@@ -1479,14 +1512,31 @@ ufs_fnv(uint64_t h, const uint8_t *p, uint64_t n)
 }
 
 static uint32_t
-ufs_entry(const char *name)
+ufs_find_entry(const char *name, bool *ambiguous)
 {
+	uint32_t found = BLOCK_MAX_PARTS;
+
+	if (ambiguous != NULL) {
+		*ambiguous = false;
+	}
 	for (uint32_t i = 0; i < ufs_parts; i++) {
 		if (strcmp((const char *)ufs_local_parts[i].name, name) == 0) {
-			return i;
+			if (found != BLOCK_MAX_PARTS) {
+				if (ambiguous != NULL) {
+					*ambiguous = true;
+				}
+				return BLOCK_MAX_PARTS;       /* ambiguous across GPTs: never choose a firmware by scan order */
+			}
+			found = i;
 		}
 	}
-	return BLOCK_MAX_PARTS;
+	return found;
+}
+
+static uint32_t
+ufs_entry(const char *name)
+{
+	return ufs_find_entry(name, NULL);
 }
 
 /*
@@ -1498,16 +1548,23 @@ int
 hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes)
 {
 	uint32_t part;
+	bool ambiguous;
 
-	if (!ufs_ready) {
+	if (!ufs_ready || ufs_closing) {
 		return ENXIO;
 	}
-	part = ufs_entry(name);
-	for (const char *slot = "_a"; part == BLOCK_MAX_PARTS && slot[0] != 0; slot = slot[1] == 'a' ? "_b" : "") {
+	if (name == NULL || (len != 0 && dst == NULL)) {
+		return EINVAL;
+	}
+	if (name[0] == 0 || strnlen(name, sizeof(ufs_local_parts[0].name)) == sizeof(ufs_local_parts[0].name)) {
+		return ENOENT;
+	}
+	part = ufs_find_entry(name, &ambiguous);
+	for (const char *slot = "_a"; !ambiguous && part == BLOCK_MAX_PARTS && slot[0] != 0; slot = slot[1] == 'a' ? "_b" : "") {
 		char slotted[48];
 
 		snprintf(slotted, sizeof(slotted), "%s%s", name, slot);
-		part = ufs_entry(slotted);
+		part = ufs_find_entry(slotted, &ambiguous);
 	}
 	if (part == BLOCK_MAX_PARTS) {
 		return ENOENT;
@@ -1617,7 +1674,7 @@ static uint64_t ufs_cmp_mailbox_ns, ufs_cmp_native_ns, ufs_cmp_bytes, ufs_cmp_sp
 static bool
 ufs_compare_batch(const struct ufs_span *s, uint32_t n, const char *what, bool quiet)
 {
-	uint64_t at, t, ns, hx = 0xcbf29ce484222325ULL, hy = hx, bytes = 0, mailbox_ns, native_ns;
+	uint64_t at, t, hx = 0xcbf29ce484222325ULL, hy = hx, bytes = 0, mailbox_ns, native_ns;
 	bool same = true;
 	int e = 0;
 
@@ -1766,7 +1823,7 @@ ufs_native_check(void)
 	/* darwin: 32 spread megabytes, 256 scattered blocks, 32 pieces that begin and end inside a block */
 	if (going && (part = ufs_entry("darwin")) < BLOCK_MAX_PARTS && ufs_lun[part] != 0xff) {
 		struct ufs_span s[256];
-		uint64_t bytes = ufs_part_bytes(part), seed = 0x9e3779b97f4a7c15ULL, total = 0;
+		uint64_t bytes = ufs_part_bytes(part), seed = 0x9e3779b97f4a7c15ULL;
 
 		for (uint32_t k = 0; k < 32; k++) {
 			s[k] = (struct ufs_span){ part, (bytes - (1 << 20)) / 32 * k / 4096 * 4096, 1 << 20 };
@@ -1780,7 +1837,6 @@ ufs_native_check(void)
 		for (uint32_t k = 0; k < 32; k++) {
 			seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
 			s[k] = (struct ufs_span){ part, (seed >> 16) % (bytes - (2 << 20)), 1 + (seed >> 40) % (512 << 10) };
-			total += s[k].len;
 		}
 		going = going && ufs_compare_batch(s, 32, "unaligned pieces", false);
 	}
@@ -1912,6 +1968,10 @@ ufs_register_nodes(uint32_t *made_out)
 	ufs_cmajor = ufs_bmajor < 0 ? -1 : cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs_bmajor);
 	if (ufs_cmajor < 0) {
 		printf("ufs: no device numbers to be had\n");
+		if (ufs_bmajor >= 0) {
+			(void)bdevsw_remove(ufs_bmajor, &ufs_bdevsw);
+			ufs_bmajor = -1;
+		}
 		return false;
 	}
 	for (uint32_t i = 0; i < ufs_parts; i++) {
@@ -1921,12 +1981,17 @@ ufs_register_nodes(uint32_t *made_out)
 		if (ufs_local_parts[i].flags & BLOCK_PART_UNIT) {
 			continue;               /* the units are for this kernel's own driver to be checked against */
 		}
-		snprintf(name, sizeof(name), "ufs_%s", ufs_local_parts[i].name);
+		if (ufs_entry(ufs_local_parts[i].name) != i) {
+			printf("ufs: %s: ambiguous partition name, no device published\n", ufs_local_parts[i].name);
+			continue;
+		}
+		/* Both inventory paths validate a terminator within name[36]; this precision cannot truncate a valid name. */
+		snprintf(name, sizeof(name), "ufs_%.*s", (int)sizeof(ufs_local_parts[i].name) - 1, ufs_local_parts[i].name);
 		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
 			printf("ufs: no node for %s (the same name twice?)\n", name);
 			continue;
 		}
-		snprintf(name, sizeof(name), "rufs_%s", ufs_local_parts[i].name);
+		snprintf(name, sizeof(name), "rufs_%.*s", (int)sizeof(ufs_local_parts[i].name) - 1, ufs_local_parts[i].name);
 		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
 		made++;
 	}
@@ -1934,13 +1999,168 @@ ufs_register_nodes(uint32_t *made_out)
 	return true;
 }
 
+/* Standalone discovery: bounded primary GPTs on ordinary LUNs, never UFS well-known units. */
+#define UFS_GPT_BLOCK       4096u
+#define UFS_GPT_ENTRIES     256u
+#define UFS_GPT_ENTRY_MAX   4096u               /* at most 1 MB of entries per LUN */
+
+static uint32_t
+ufs_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static uint64_t
+ufs_le64(const uint8_t *p)
+{
+	return ufs_le32(p) | (uint64_t)ufs_le32(p + 4) << 32;
+}
+
+static bool
+ufs_gpt_used(const uint8_t *entry)
+{
+	static const uint8_t zero[16];
+
+	return memcmp(entry, zero, sizeof(zero)) != 0;
+}
+
+/* The inventory/devfs ABI holds 35 ASCII characters: no truncation, lossy conversion or paths. */
+static bool
+ufs_gpt_name(const uint8_t *entry, char name[36])
+{
+	for (unsigned i = 0; i < 36; i++) {
+		uint16_t ch = entry[56 + 2 * i] | (uint16_t)entry[57 + 2 * i] << 8;
+
+		if (ch == 0) {
+			name[i] = 0;
+			return i != 0 && strcmp(name, ".") != 0 && strcmp(name, "..") != 0;
+		}
+		if (i == 35 || !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+		    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.')) {
+			return false;
+		}
+		name[i] = (char)ch;
+	}
+	return false;
+}
+
+/* Publish nothing from this LUN unless its entire primary header/table and all extents validate. */
+static bool
+ufs_discover_gpt(uint8_t lun, uint64_t blocks, uint8_t *header, bool *overflow)
+{
+	uint8_t *entries = NULL;
+	uint32_t count, size, header_size, want, table_bytes, read_bytes, named = 0;
+	uint64_t first, last, table_lba, table_blocks;
+	const char *why = "no primary GPT header";
+	bool good = false;
+
+	if (ufshc_read(lun, UFS_GPT_BLOCK, header, UFS_GPT_BLOCK) != 0 || memcmp(header, "EFI PART", 8) != 0) {
+		goto out;
+	}
+	header_size = ufs_le32(header + 12);
+	why = "invalid GPT header layout";
+	if (ufs_le32(header + 8) != 0x00010000 || header_size < 92 || header_size > UFS_GPT_BLOCK ||
+	    ufs_le32(header + 20) != 0) {
+		goto out;
+	}
+	want = ufs_le32(header + 16);
+	bzero(header + 16, 4);
+	why = "GPT header CRC mismatch";
+	if (crc32(0, header, header_size) != want) {
+		goto out;
+	}
+	first = ufs_le64(header + 40);
+	last = ufs_le64(header + 48);
+	table_lba = ufs_le64(header + 72);
+	count = ufs_le32(header + 80);
+	size = ufs_le32(header + 84);
+	why = "unsupported GPT entry count or size";
+	if (count == 0 || count > UFS_GPT_ENTRIES || size < 128 || size > UFS_GPT_ENTRY_MAX || (size & (size - 1)) != 0) {
+		goto out;
+	}
+	/* Multiplication/rounding is bounded by the limits above, before allocation or any table read. */
+	table_bytes = count * size;
+	read_bytes = (table_bytes + UFS_GPT_BLOCK - 1) & ~(UFS_GPT_BLOCK - 1);
+	table_blocks = read_bytes / UFS_GPT_BLOCK;
+	why = "GPT bounds outside the unit or overlapping metadata";
+	if (ufs_le64(header + 24) != 1 || ufs_le64(header + 32) != blocks - 1 ||
+	    first > last || last >= blocks - 1 || table_lba < 2 || table_lba >= first ||
+	    table_blocks > first - table_lba || table_blocks > blocks - 2 - last) {
+		goto out;
+	}
+	entries = kalloc_data(read_bytes, Z_WAITOK);
+	why = "could not read GPT entries";
+	if (entries == NULL || ufshc_read(lun, table_lba * UFS_GPT_BLOCK, entries, read_bytes) != 0) {
+		goto out;
+	}
+	why = "GPT entry CRC mismatch";
+	if (crc32(0, entries, table_bytes) != ufs_le32(header + 88)) {
+		goto out;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *e = entries + i * size;
+		uint64_t begin = ufs_le64(e + 32), end = ufs_le64(e + 40);
+		char name[36];
+
+		if (!ufs_gpt_used(e)) {
+			continue;
+		}
+		why = "partition outside GPT usable bounds";
+		if (begin < first || end < begin || end > last) {
+			goto out;
+		}
+		for (uint32_t j = 0; j < i; j++) {
+			const uint8_t *other = entries + j * size;
+
+			why = "overlapping GPT partitions";
+			if (ufs_gpt_used(other) && begin <= ufs_le64(other + 40) && ufs_le64(other + 32) <= end) {
+				goto out;
+			}
+		}
+		named += ufs_gpt_name(e, name);
+	}
+	why = "partition inventory full";
+	if (named > BLOCK_MAX_PARTS - ufs_parts) {
+		*overflow = true;               /* an incomplete inventory cannot detect cross-LUN name collisions */
+		goto out;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *e = entries + i * size;
+		struct loader_block_part *p = &ufs_local_parts[ufs_parts];
+		char name[36];
+
+		if (!ufs_gpt_used(e) || !ufs_gpt_name(e, name)) {
+			continue;
+		}
+		bzero(p, sizeof(*p));
+		strlcpy(p->name, name, sizeof(p->name));
+		p->unit = p->lun = lun;
+		p->block_size = UFS_GPT_BLOCK;
+		p->start_lba = ufs_le64(e + 32);
+		p->blocks = ufs_le64(e + 40) - p->start_lba + 1;
+		ufs_lun[ufs_parts] = lun;
+		ufs_lun_offset[ufs_parts++] = p->start_lba * UFS_GPT_BLOCK;
+	}
+	printf("ufs: native: LUN %u: %llu blocks of 4096 bytes, validated GPT, %u named partitions\n", lun, blocks, named);
+	good = true;
+out:
+	if (!good) {
+		printf("ufs: native: LUN %u: %s; no partitions from this unit\n", lun, why);
+	}
+	if (entries != NULL) {
+		kfree_data(entries, read_bytes);
+	}
+	return good;
+}
+
 static void
 ufs_init_standalone(uint32_t mode)
 {
-	struct ufshc_loader offer = { .hc_pa = hakios_board()->storage.ufs_hc };
-	uint8_t *gpt = NULL, *entries = NULL;
-	uint64_t entry_lba;
-	uint32_t num_entries, entry_size, entries_bytes, made = 0;
+	const struct hakios_board *b = hakios_board();
+	struct ufshc_loader offer = { .hc_pa = b != NULL ? b->storage.ufs_hc : 0 };
+	uint8_t *header = NULL;
+	uint32_t made = 0, mask = 0;
+	bool overflow = false;
 
 	if (offer.hc_pa == 0) {
 		return;
@@ -1949,88 +2169,114 @@ ufs_init_standalone(uint32_t mode)
 	if (!ufshc_probe(&offer, mode == 2) || mode == 2) {
 		return;
 	}
-	ufshc_set_luns(1u << 0);
-	if (ufs_native_in(true) != 0) {
+	ufshc_set_luns(1u << 0);              /* retain the existing controller handoff proof */
+	if (ufs_native_in(mode != 3) != 0) {
 		return;
 	}
-	gpt = kalloc_data(4096, Z_WAITOK);
-	if (gpt == NULL || ufshc_read(0, 4096, gpt, 4096) != 0 || memcmp(gpt, "EFI PART", 8) != 0) {
-		printf("ufs: native: LUN 0 has no GPT header\n");
-		goto out;
+	if (mode == 3) {
+		ufs_native_out("standalone dry run, no command");
+		return;
 	}
-	memcpy(&entry_lba, gpt + 72, sizeof(entry_lba));
-	memcpy(&num_entries, gpt + 80, sizeof(num_entries));
-	memcpy(&entry_size, gpt + 84, sizeof(entry_size));
-	if (entry_size < 128 || num_entries == 0 || num_entries > 256) {
-		printf("ufs: native: unexpected GPT layout (%u entries of %u bytes)\n", num_entries, entry_size);
-		goto out;
-	}
-	entries_bytes = ((num_entries * entry_size) + 4095u) & ~4095u;
-	entries = kalloc_data(entries_bytes, Z_WAITOK);
-	if (entries == NULL || ufshc_read(0, entry_lba * 4096, entries, entries_bytes) != 0) {
-		printf("ufs: native: could not read GPT entries on LUN 0\n");
+	header = kalloc_data(UFS_GPT_BLOCK, Z_WAITOK);
+	if (header == NULL) {
 		goto out;
 	}
 	ufs_parts = 0;
-	for (uint32_t i = 0; i < num_entries && ufs_parts < BLOCK_MAX_PARTS; i++) {
-		const uint8_t *e = entries + i * entry_size;
-		uint64_t first_lba, last_lba;
-		bool empty = true;
-		char name[36];
-		uint32_t n = 0;
+	ufs_native_luns = 0;
+	ufshc_set_luns(0xff);                 /* discovery reads only; never changes a write window */
+	for (uint8_t lun = 0; lun < 8 && ufshc_available(); lun++) {
+		uint64_t blocks = 0;
+		uint32_t block_size = 0;
+		int error = ufshc_capacity(lun, &blocks, &block_size);
 
-		for (uint32_t b = 0; b < 16; b++) {
-			if (e[b] != 0) {
-				empty = false;
-				break;
-			}
+		if (error != 0) {
+			printf("ufs: native: LUN %u: no capacity (%d)\n", lun, error);
+			continue;                    /* absent LUNs need not be contiguous */
 		}
-		if (empty) {
+		/* The existing read/write engine uses 4K READ(10); reject, never reinterpret, other geometry. */
+		if (block_size != UFS_GPT_BLOCK || blocks < 6 || blocks > UINT32_MAX) {
+			printf("ufs: native: LUN %u: unsupported geometry (%llu blocks of %u bytes)\n", lun, blocks, block_size);
 			continue;
 		}
-		memcpy(&first_lba, e + 32, sizeof(first_lba));
-		memcpy(&last_lba, e + 40, sizeof(last_lba));
-		if (last_lba < first_lba) {
-			continue;
+		if (ufs_discover_gpt(lun, blocks, header, &overflow)) {
+			mask |= 1u << lun;
+			ufs_native_luns++;
 		}
-		for (uint32_t c = 0; c < 36 && n < sizeof(name) - 1; c++) {
-			uint16_t ch = (uint16_t)e[56 + c * 2] | ((uint16_t)e[56 + c * 2 + 1] << 8);
-			if (ch == 0) {
-				break;
-			}
-			name[n++] = (ch < 0x80) ? (char)ch : '?';
+		if (overflow) {
+			printf("ufs: native: inventory incomplete; no standalone partitions published\n");
+			goto out;
 		}
-		name[n] = 0;
-		if (n == 0) {
-			continue;
-		}
-		memset(&ufs_local_parts[ufs_parts], 0, sizeof(ufs_local_parts[ufs_parts]));
-		strlcpy(ufs_local_parts[ufs_parts].name, name, sizeof(ufs_local_parts[ufs_parts].name));
-		ufs_local_parts[ufs_parts].unit = 0;
-		ufs_local_parts[ufs_parts].block_size = 4096;
-		ufs_local_parts[ufs_parts].start_lba = first_lba;
-		ufs_local_parts[ufs_parts].blocks = last_lba - first_lba + 1;
-		ufs_lun[ufs_parts] = 0;
-		ufs_lun_offset[ufs_parts] = first_lba * 4096;
-		ufs_parts++;
 	}
+	ufshc_set_luns(mask);
 	ufs_buffer_size = 256 * 1024;
-	if (!ufs_register_nodes(&made)) {
+	if (!ufshc_available() || ufs_parts == 0 || !ufs_register_nodes(&made)) {
 		goto out;
 	}
-	ufs_native_luns = 1;
 	ufs_native_mapped = true;
 	ufs_native_on = true;
 	ufs_ready = true;
-	printf("ufs: %u LUN 0 partitions as /dev/ufs_NAME and /dev/rufs_NAME (standalone native UFS)\n", made);
+	printf("ufs: %u partitions on %u ordinary LUNs (mask %#x) as /dev/ufs_NAME and /dev/rufs_NAME (standalone native UFS)\n",
+	    made, ufs_native_luns, mask);
 	ufs_workers_start();
 	ufs_start_oops_log();
-out:
-	if (entries != NULL) {
-		kfree_data(entries, entries_bytes);
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		if (!(ufs_local_parts[i].flags & BLOCK_PART_UNIT) &&
+		    strncmp((const char *)ufs_local_parts[i].name, "darwin", 7) == 0) {
+			(void)hakios_media_publish("disk0", ufs_local_parts[i].blocks * ufs_local_parts[i].block_size,
+			    ufs_local_parts[i].block_size, ufs_bmajor, (int)i);
+			break;
+		}
 	}
-	if (gpt != NULL) {
-		kfree_data(gpt, 4096);
+	uint32_t write_arg = 0;
+	if (PE_parse_boot_argn("ufs_write", &write_arg, sizeof(write_arg)) && write_arg == 1) {
+		if (!UFS_OWN) {
+			printf("ufs: this board names no partition to write into (ufs_write=1 ignored)\n");
+		} else {
+			for (uint32_t i = 0; i < ufs_parts; i++) {
+				if (!(ufs_local_parts[i].flags & BLOCK_PART_UNIT) &&
+				    strncmp((const char *)ufs_local_parts[i].name, "darwin", 7) == 0 &&
+				    ufs_lun[i] == 0 &&
+				    ufs_lun_offset[i] == UFS_DARWIN_FIRST * 4096 &&
+				    ufs_local_parts[i].blocks == UFS_DARWIN_BLOCKS &&
+				    ufs_local_parts[i].block_size == 4096 &&
+				    UFS_WRITE_FIRST < UFS_DARWIN_BLOCKS &&
+				    UFS_VAR_FIRST < UFS_DARWIN_BLOCKS) {
+					ufs_write_part = (int)i;
+					ufs_var_lun = ufs_lun[i];
+					ufs_var_lba = UFS_DARWIN_FIRST + UFS_VAR_FIRST;
+					ufs_var_native = ufshc_set_write_window(ufs_var_lun,
+					    UFS_DARWIN_FIRST + UFS_WRITE_FIRST,
+					    UFS_DARWIN_FIRST + UFS_DARWIN_BLOCKS) == 0;
+					(void)devfs_make_node(makedev(ufs_bmajor, UFS_VAR_MINOR), DEVFS_BLOCK,
+					    UID_ROOT, GID_OPERATOR, 0640, "ufs_darwin_var");
+					(void)devfs_make_node(makedev(ufs_cmajor, UFS_VAR_MINOR), DEVFS_CHAR,
+					    UID_ROOT, GID_OPERATOR, 0640, "rufs_darwin_var");
+					printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
+					    "everything else of the storage is read only\n",
+					    UFS_WRITE_FIRST, (UFS_DARWIN_BLOCKS - UFS_WRITE_FIRST) * 4096 >> 20);
+					printf("ufs: /dev/ufs_darwin_var: the data volume, darwin's blocks %llu..%llu (%llu MB), written %s\n",
+					    UFS_VAR_FIRST, UFS_DARWIN_BLOCKS - 1, ufs_var_bytes() >> 20,
+					    ufs_var_native ? "by this kernel's own driver, into that window only" : "through the loader");
+					break;
+				}
+			}
+			if (ufs_write_part < 0) {
+				printf("ufs: standalone: darwin partition did not match board storage bounds\n");
+			}
+		}
+	}
+out:
+	if (header != NULL) {
+		kfree_data(header, UFS_GPT_BLOCK);
+	}
+	if (!ufs_ready) {
+		ufs_parts = 0;
+		ufs_native_luns = 0;
+		bzero(ufs_local_parts, sizeof(ufs_local_parts));
+		bzero(ufs_lun_offset, sizeof(ufs_lun_offset));
+		memset(ufs_lun, 0xff, sizeof(ufs_lun));
+		ufshc_set_luns(0);
+		ufs_native_out("standalone discovery failed");
 	}
 }
 
@@ -2040,7 +2286,16 @@ hakios_ufs_init(void)
 	uint64_t pa = 0, buffer_pa;
 	uint32_t check = 0, made = 0;
 	vm_offset_t base;
+	int32_t probe = 0;
 
+	/* The diagnostic requires our capacity/GPT-validated mappings, never a loader inventory or its
+	 * write offer. Old ufs_{write,bench,check,native_check,native_bench} arguments cannot enter those paths. */
+	if (PE_parse_boot_argn("firmware_probe", &probe, sizeof(probe)) && probe != 0) {
+		if (probe == 1) {
+			ufs_init_standalone(1);
+		}
+		return;
+	}
 	if (!PE_parse_boot_argn("ufs_shared_pa", &pa, sizeof(pa)) || pa == 0) {
 		if (PE_parse_boot_argn("ufs_native", &check, sizeof(check)) && check != 0) {
 			ufs_init_standalone(check);
@@ -2255,22 +2510,26 @@ static uint8_t ufs_oops_buf[256 * 1024];
 static void
 ufs_start_oops_log(void)
 {
+	static bool started;
 	uint32_t oops_on = 0;
 
-	if (!PE_parse_boot_argn("ufs_oops_log", &oops_on, sizeof(oops_on)) || oops_on != 1) {
+	if (started || !ufs_native_on || !PE_parse_boot_argn("ufs_oops_log", &oops_on, sizeof(oops_on)) || oops_on != 1) {
 		return;
 	}
 	for (uint32_t i = 0; i < ufs_parts; i++) {
 		if (strncmp((const char *)ufs_local_parts[i].name, "oops", 5) == 0 &&
+		    ufs_entry("oops") == i && ufs_lun[i] < 8 && ufs_lun_offset[i] % 4096 == 0 &&
 		    !(ufs_local_parts[i].flags & BLOCK_PART_UNIT) &&
 		    ufs_local_parts[i].block_size == 4096 &&
 		    ufs_local_parts[i].blocks >= 64) {
 			thread_t ot;
 
-			ufs_oops_unit = ufs_local_parts[i].unit;
-			ufs_oops_lba = ufs_local_parts[i].start_lba;
-			ufshc_allow_oops_write(ufs_oops_unit, ufs_oops_lba, ufs_local_parts[i].blocks);
+			ufs_oops_unit = ufs_lun[i];
+			ufs_oops_lba = ufs_lun_offset[i] / 4096;
+			ufshc_allow_oops_write(ufs_oops_unit, ufs_oops_lba,
+			    ufs_local_parts[i].blocks);
 			if (kernel_thread_start(ufs_oops_thread, NULL, &ot) == KERN_SUCCESS) {
+				started = true;
 				thread_set_thread_name(ot, "oops_log");
 				thread_deallocate(ot);
 			}
@@ -2350,11 +2609,11 @@ hakios_ufs_close(void)
 {
 	uint64_t deadline;
 
+	ufs_closing = true;
+	ufs_barrier();
 	if (ufs_page == NULL) {
 		return;
 	}
-	ufs_closing = true;
-	ufs_barrier();
 	clock_interval_to_deadline(2, NSEC_PER_SEC, &deadline);
 	/* (and one that is being raised: it sees ufs_closing and is not, or is raised and answered -- ufs_request) */
 	while ((ufs_asking || ufs_page->answer.answered != ufs_page->ask.request) && mach_absolute_time() < deadline) {

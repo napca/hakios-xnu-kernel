@@ -159,6 +159,7 @@ struct hakios_metal_cb {
     std::shared_ptr<Buffer> indirect;  // hakios_metal_cb_set_indirect's, for the next draw alone
     std::vector<CommandBuffer::DrawTime> drawTimes;   // hakios_metal_cb_draw_time's, read at its first call (I 0)
     uint64_t indirectOffset = 0;
+    bool dedupRegs = true; // diagnostic opt-out; still encode every draw and all of its state
     std::shared_ptr<Deferrer> deferrer;   // the queue's, when it records deferred
     // jobs posted for this buffer and not yet done; shared so a job counting itself done keeps the counter alive even
     // if the command buffer was freed inside that job (a completion handler releasing the last reference)
@@ -1025,6 +1026,11 @@ void hakios_metal_cb_set_gmem(hakios_metal_cb* cb, int on) {
     cb->cb->setGmem(on != 0);
 }
 
+void hakios_metal_cb_set_dedup_regs(hakios_metal_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->dedupRegs = on != 0; });
+    cb->dedupRegs = on != 0;
+}
+
 void hakios_metal_cb_set_gmem_off(hakios_metal_cb* cb, unsigned bits) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
     cb->cb->setGmemOff(bits);
@@ -1721,7 +1727,9 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
             d.visibilityReset = pass->visibility_reset != 0;
         }
     }
-    if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb)) {
+    render::Options options;
+    options.dedupRegs = cb->dedupRegs;
+    if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb, options)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }

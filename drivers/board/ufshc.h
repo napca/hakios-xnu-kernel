@@ -25,6 +25,8 @@ void ufshc_set_luns(uint32_t mask);
 int ufshc_switch_in(bool prove);
 int ufshc_switch_out(const char *why);
 bool ufshc_list_in(void);
+/* Read-only geometry, ordinary LUNs only; no assumption about the returned logical block size. */
+int ufshc_capacity(uint8_t lun, uint64_t *blocks, uint32_t *block_size);
 int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
 /* the same, the waiter looking at its request for SPIN_US before it sleeps (0: as ufshc_read) */
 int ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, uint32_t spin_us);

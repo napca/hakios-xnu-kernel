@@ -180,7 +180,7 @@ done
 [ -z "$missing" ] || exit 1
 $CC -c out/stubs.s -o out/stubs.o
 # four names are shown: where the kernel enters (lx_prepare(), lx_start(), lx_stop() and lx_transmit() of board/lx.h)
-printf '_lx_prepare\n_lx_start\n_lx_stop\n_lx_transmit\n' > out/exported.txt
+printf '_lx_backend_id\n_lx_prepare\n_lx_start\n_lx_stop\n_lx_transmit\n' > out/exported.txt
 $LD -r -arch arm64 -exported_symbols_list out/exported.txt out/all.o out/stubs.o -o out/ath11k.o 2> out/ld.err ||
 	{ cat out/ld.err; exit 1; }
 rm -f out/all.o

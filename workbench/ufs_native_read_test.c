@@ -15,6 +15,10 @@
 
 #include "fakekernel.h"
 
+static int probe_allocate(void *, vm_offset_t *, vm_size_t, vm_offset_t, int, int, int, int);
+static void probe_release(void *, vm_offset_t, vm_size_t);
+static kern_return_t probe_thread(thread_continue_t, void *, thread_t *);
+
 /* what the driver says, kept where logged() looks */
 void loader_log_putc(char c);
 
@@ -36,10 +40,17 @@ said(const char *format, ...)
 #pragma GCC diagnostic ignored "-Wformat"
 #define printf said
 #define HAKIOS_MMIO_TEST 1
+#define kmem_alloc_contig probe_allocate
+#define kmem_free probe_release
+#define kernel_thread_start probe_thread
 #include "board/ufshc.c"
 #undef printf
+#undef kmem_alloc_contig
+#undef kmem_free
+#undef kernel_thread_start
 
-vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size __unused) { return phys_addr; }
+static vm_offset_t mapped_controller;
+vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size __unused) { return mapped_controller ? mapped_controller : phys_addr; }
 vm_offset_t ml_io_map_unmappable(vm_offset_t p, vm_size_t s __unused, unsigned int f __unused) { return p; }
 uint64_t kvtophys(vm_offset_t va) { return va; }
 boolean_t pmap_valid_address(uint64_t addr __unused) { return TRUE; }
@@ -51,6 +62,48 @@ extern char log_text[];
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
+
+/* Actual ufshc_probe allocation/thread failures, without starting a real poller in probe-only tests. */
+static bool probing, refuse_poller;
+static unsigned probe_allocations, probe_frees, probe_fail_at, probe_pollers;
+static struct { vm_offset_t address; vm_size_t size; } probe_memory[SLOTS + 1];
+static int
+probe_allocate(void *map, vm_offset_t *address, vm_size_t size, vm_offset_t mask, int max, int pmask, int flags, int tag)
+{
+	if (!probing) { return kmem_alloc_contig(map, address, size, mask, max, pmask, flags, tag); }
+	unsigned i = probe_allocations++;
+	CHECK(i < SLOTS + 1, "bounded probe allocations");
+	if (probe_allocations == probe_fail_at || i >= SLOTS + 1) { return KERN_FAILURE; }
+	int error = kmem_alloc_contig(map, address, size, mask, max, pmask, flags, tag);
+	if (error == KERN_SUCCESS) { probe_memory[i].address = *address; probe_memory[i].size = size; }
+	return error;
+}
+static void
+probe_release(void *map, vm_offset_t address, vm_size_t size)
+{
+	if (!probing) { kmem_free(map, address, size); return; }
+	for (unsigned i = 0; i < SLOTS + 1; i++) {
+		if (probe_memory[i].address == address && address != 0) {
+			CHECK(size == probe_memory[i].size, "probe frees exact allocation size");
+			probe_memory[i].address = 0;
+			probe_frees++;
+			kmem_free(map, address, size);
+			return;
+		}
+	}
+	CHECK(false, "unknown or duplicate probe free");
+}
+static kern_return_t
+probe_thread(thread_continue_t fn, void *arg, thread_t *thread)
+{
+	if (!probing) { return kernel_thread_start(fn, arg, thread); }
+	probe_pollers++;
+	CHECK(fn == hc_poller && arg == NULL, "controller starts only its completion poller");
+	if (refuse_poller) { return KERN_FAILURE; }
+	fake_threads_started++;
+	*thread = (thread_t)(uintptr_t)0x7e57;
+	return KERN_SUCCESS;
+}
 
 /* ---- the controller ------------------------------------------------------------------------------------- */
 
@@ -71,7 +124,15 @@ static volatile uint8_t ocs_given;              /* the OCS the controller gives 
 static volatile unsigned clears;                /* writes to UTRLCLR */
 static volatile uint8_t answer_status;          /* the SCSI status the unit answers with (0: good) */
 static volatile uint32_t residual_given;         /* bytes the unit says it did not move (its response's residual, underflow) */
-static struct { uint8_t lun, slot; uint32_t lba, blocks; } asked[64];
+static struct { uint8_t lun, slot, op; uint32_t lba, blocks; } asked[64];
+static uint64_t capacity_last = 30719999;
+static uint32_t capacity_block = 4096;
+static unsigned capacity_attentions;
+static uint8_t capacity_sense_size = 18, capacity_sense_code = 0x70, capacity_sense_key = 0x06;
+static int capacity_segment = -1;
+static uint8_t capacity_ehs;
+static unsigned capacity_bad_header;
+static uint8_t capacity_bad_op = 0x25;
 
 #define REG(r)          registers[(r) / 4]
 
@@ -128,10 +189,12 @@ do_slot(unsigned slot)
 	uint32_t lba = (uint32_t)u[18] << 24 | u[19] << 16 | u[20] << 8 | u[21], blocks = (uint32_t)u[23] << 8 | u[24];
 	uint32_t entries = utrd[slot][7] & 0xffff;
 	uint64_t at = (uint64_t)lba * BLOCK;
+	uint32_t capacity_at = 0;
 
 	if (commands < 64) {
 		asked[commands].lun = u[2];
 		asked[commands].slot = (uint8_t)slot;
+		asked[commands].op = u[16];
 		asked[commands].lba = lba;
 		asked[commands].blocks = blocks;
 	}
@@ -141,13 +204,48 @@ do_slot(unsigned slot)
 		uint8_t *to = (uint8_t *)(uintptr_t)((uint64_t)prd[1] << 32 | prd[0]);
 
 		for (uint32_t i = 0; i <= prd[3]; i++) {
-			to[i] = made_up(u[2], at++);
+			if (u[16] == 0x25 || u[16] == 0x9e) {
+				uint32_t pos = capacity_at++, width = u[16] == 0x25 ? 4 : 8;
+				uint64_t last = u[16] == 0x25 && capacity_last >= UINT32_MAX ? UINT32_MAX : capacity_last;
+
+				to[i] = pos < width ? (uint8_t)(last >> (8 * (width - 1 - pos))) :
+				    pos < width + 4 ? (uint8_t)(capacity_block >> (8 * (width + 3 - pos))) : 0;
+			} else {
+				to[i] = made_up(u[2], at++);
+			}
 		}
 	}
 	memset(r, 0, 64);
 	r[0] = UPIU_RESPONSE;
+	r[2] = u[2];
 	r[3] = u[3];
 	r[7] = answer_status;
+	if ((u[16] == 0x25 || u[16] == 0x9e) && capacity_attentions != 0) {
+		unsigned segment = capacity_segment < 0 ? capacity_sense_size + 2u : (unsigned)capacity_segment;
+
+		capacity_attentions--;
+		r[7] = 0x02;
+		r[8] = capacity_ehs;
+		r[10] = (uint8_t)(segment >> 8);
+		r[11] = (uint8_t)segment;
+		r[33] = capacity_sense_size;
+		r[34] = capacity_sense_code;
+		r[36] = capacity_sense_key;
+	}
+	if (u[16] == capacity_bad_op && capacity_bad_header) {
+		switch (capacity_bad_header) {
+		case 1: r[8] = 1; break;              /* EHS */
+		case 2: r[11] = 33; break;            /* segment larger than cached response */
+		case 3: r[11] = 1; break;             /* cannot contain the sense length */
+		case 4: r[11] = 5; r[33] = 18; break; /* sense exceeds segment */
+		case 5: r[11] = 32; r[33] = 30; break;/* sense exceeds UFS fixed sense bound */
+		case 6: r[0] |= 0x80; break;          /* reserved transaction bits */
+		case 7: r[2] ^= 1; break;             /* wrong LUN */
+		case 8: r[33] = 3; break;             /* sense with no segment */
+		case 9: r[3] ^= 1; break;             /* wrong task tag */
+		case 10: r[6] = 1; break;             /* response code */
+		}
+	}
 	if (residual_given != 0) {
 		r[1] = 0x20;                    /* (underflow) */
 		r[12] = (uint8_t)(residual_given >> 24);
@@ -625,6 +723,234 @@ no_read_before_the_proof(void)
 	CHECK(ufshc_read(0, 0, out, sizeof(out)) == 0 && commands == 1, "rung once proven");
 }
 
+static void
+capacity_ten(void)
+{
+	uint64_t blocks = 0;
+	uint32_t bs = 0;
+	struct hc_cmd c;
+
+	in();
+	hc_make_capacity(&c, 3, 0, false);
+	CHECK(c.upiu[16] == 0x25 && c.upiu[15] == 8 && c.dw0 == (UTRD_CT_UFS | UTRD_DD_IN), "READ CAPACITY(10), 8 bytes in");
+	CHECK(ufshc_capacity(3, &blocks, &bs) == 0 && blocks == capacity_last + 1 && bs == 4096, "geometry, big endian, last LBA plus one");
+	CHECK(commands == 1 && asked[0].lun == 3 && asked[0].op == 0x25 && hc_free == 1 && hc_in_flight == 0, "one read-only command, slot freed");
+	capacity_block = 512;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == 0 && bs == 512, "report the actual block size, not the data engine's assumption");
+}
+
+static void
+capacity_sixteen(void)
+{
+	uint64_t blocks = 0;
+	uint32_t bs = 0;
+	struct hc_cmd c;
+
+	in();
+	capacity_last = UINT64_C(0x100000123);
+	hc_make_capacity(&c, 0, 0, true);
+	CHECK(c.upiu[16] == 0x9e && c.upiu[17] == 0x10 && c.upiu[15] == 32 && c.upiu[29] == 32, "READ CAPACITY(16), service action and allocation length");
+	CHECK(ufshc_capacity(0, &blocks, &bs) == 0 && blocks == capacity_last + 1 && bs == 4096, "64-bit capacity");
+	CHECK(commands == 2 && asked[0].op == 0x25 && asked[1].op == 0x9e, "saturated (10) followed by (16)");
+	capacity_last = UINT64_MAX;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EINVAL, "do not wrap a capacity of 2^64 blocks");
+}
+
+static void
+capacity_retry(void)
+{
+	uint64_t blocks = 0;
+	uint32_t bs = 0;
+
+	in();
+	capacity_attentions = 1;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == 0 && commands == 2 && blocks == capacity_last + 1, "one unit attention retried");
+	capacity_attentions = 3;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 4 && capacity_attentions == 1, "persistent attention bounded to two attempts");
+	CHECK(hc_free == 1 && hc_in_flight == 0 && !hc_dead, "a CHECK CONDITION does not poison the controller or leak a slot");
+}
+
+static void
+capacity_errors(void)
+{
+	uint64_t blocks = 123;
+	uint32_t bs = 456;
+
+	in();
+	CHECK(ufshc_capacity(0, NULL, &bs) == EINVAL && ufshc_capacity(0, &blocks, NULL) == EINVAL && commands == 0, "invalid output pointers");
+	for (unsigned lun = 0; lun < 256; lun++) {
+		if (lun != 0 && lun != 3) {
+			CHECK(ufshc_capacity((uint8_t)lun, &blocks, &bs) == EPERM && commands == 0, "no command to unselected/well-known LUN %#x", lun);
+		}
+	}
+	answer_status = 0x02;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 1 && blocks == 123 && bs == 456, "CHECK CONDITION without attention not retried, output unchanged");
+	answer_status = 0;
+	residual_given = 1;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 2 && blocks == 123 && bs == 456, "short capacity rejected");
+	residual_given = 0;
+	ocs_given = 1;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 3, "bad OCS rejected");
+	ocs_given = 0;
+	capacity_block = 0;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EINVAL, "zero block size rejected");
+	hc_in = false;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == ENXIO && commands == 4, "no capacity with the list out");
+}
+
+static void
+capacity_sense(void)
+{
+	uint64_t blocks = 123;
+	uint32_t bs = 456;
+
+	in();
+	capacity_sense_size = 2;
+	capacity_attentions = 2;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 1 && capacity_attentions == 1, "truncated fixed sense not retried");
+	capacity_sense_size = 18;
+	capacity_sense_code = 0x72;
+	capacity_attentions = 2;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 2 && capacity_attentions == 1, "descriptor/unknown sense not misread as fixed attention");
+	capacity_sense_code = 0x70;
+	capacity_segment = 5;
+	capacity_attentions = 2;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 3 && capacity_attentions == 1, "sense length exceeds declared segment, not retried");
+	capacity_segment = 33;
+	capacity_attentions = 2;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 4 && capacity_attentions == 1, "segment exceeds cached response, not retried");
+	capacity_segment = -1;
+	capacity_sense_size = 31;
+	capacity_attentions = 2;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 5 && capacity_attentions == 1, "oversized UFS sense, not retried");
+	capacity_sense_size = 18;
+	capacity_ehs = 1;
+	capacity_attentions = 2;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 6 && capacity_attentions == 1, "EHS must not be interpreted as fixed sense");
+	capacity_ehs = 0;
+	capacity_sense_key = 0x05;
+	capacity_attentions = 2;
+	CHECK(ufshc_capacity(0, &blocks, &bs) == EIO && commands == 7 && capacity_attentions == 1, "ILLEGAL REQUEST from absent LUN not retried");
+	CHECK(blocks == 123 && bs == 456 && hc_free == 1 && hc_in_flight == 0, "failure preserves outputs and frees slot");
+}
+
+static void
+read_headers(void)
+{
+	static uint8_t out[BLOCK];
+
+	in();
+	capacity_bad_op = 0x28;
+	for (unsigned bad = 1; bad <= 10; bad++) {
+		capacity_bad_header = bad;
+		memset(out, 0x5a, sizeof(out));
+		CHECK(ufshc_read(3, BLOCK, out, sizeof(out)) == EIO && commands == bad,
+		    "malformed read response %u is not accepted or retried", bad);
+		for (unsigned i = 0; i < sizeof(out); i++) { CHECK(out[i] == 0x5a, "no data copied from malformed response"); }
+		CHECK(hc_errors == bad && hc_requests == 0 && hc_bytes == 0 && hc_free == 1 && hc_in_flight == 0 && !hc_dead,
+		    "malformed response counted and slot returned");
+	}
+	capacity_bad_header = 0;
+	CHECK(ufshc_read(3, BLOCK, out, sizeof(out)) == 0 && is_unit(3, BLOCK, out, sizeof(out)), "valid read still accepted");
+}
+
+static void
+capacity_headers(void)
+{
+	uint64_t blocks = 123;
+	uint32_t bs = 456;
+
+	in();
+	for (unsigned sixteen = 0; sixteen < 2; sixteen++) {
+		capacity_last = sixteen ? UINT64_C(0x100000123) : 30719999;
+		capacity_bad_op = sixteen ? 0x9e : 0x25;
+		for (unsigned bad = 1; bad <= 10; bad++) {
+			unsigned before = commands;
+			capacity_bad_header = bad;
+			CHECK(ufshc_capacity(3, &blocks, &bs) == EIO && commands == before + 1 + sixteen && blocks == 123 && bs == 456,
+			    "good SCSI status with malformed header %u cannot publish geometry", bad);
+			CHECK(hc_free == 1 && hc_in_flight == 0 && !hc_dead, "slot freed, no retries for malformed header");
+		}
+	}
+	capacity_bad_header = 0;
+	CHECK(ufshc_capacity(3, &blocks, &bs) == 0 && blocks == capacity_last + 1 && bs == 4096, "valid large capacity still accepted");
+}
+
+static struct ufshc_loader
+probe_offer(void)
+{
+	probing = true;
+	mapped_controller = (vm_offset_t)registers;
+	REG(UFSHC_CAP) = CAP_64AS | 31;
+	REG(UFSHC_VER) = 0x210;
+	REG(UFSHC_HCE) = 1;
+	REG(UFSHC_HCS) = HCS_DP | HCS_UTRLRDY;
+	REG(UFSHC_UTRLRSR) = 1;
+	REG(UFSHC_UTRLBA) = UEFI_LO;
+	return (struct ufshc_loader){ .hc_pa = 0x1d84000 };
+}
+static void
+probe_isolation_mode(int mode)
+{
+	struct ufshc_loader offer = probe_offer();
+	boot_args = mode == 1 ?
+	    "firmware_probe=1 ufs_native_hang=1 ufs_native_leave=1 ufs_native_slots=31 ufs_native_buffer=4194304 ufs_workers=16" :
+	    "firmware_probe=-1 ufs_native_hang=1 ufs_native_leave=1 ufs_native_slots=31 ufs_native_buffer=4194304 ufs_workers=16";
+	CHECK(ufshc_probe(&offer, false), "real controller probe accepts model");
+	CHECK(hc_hang_after == 0 && hc_leave == 0 && hc_nslots == 1 && hc_free == 2 && hc_slot_buffer == SLOT_BUFFER_DEFAULT,
+	    "probe mode overrides all stale fault/list/slot/buffer arguments");
+	CHECK(probe_allocations == 2 && probe_pollers == 1 && fake_threads_started == fake_threads_released &&
+	    hc_write_end == 0 && commands == 0 && doorbells == 0 && REG(UFSHC_UTRLBA) == UEFI_LO,
+	    "one list, one data buffer and completion poller only; no command/write authority/list switch");
+	for (unsigned i = 0; i < SLOTS; i++) { CHECK((hc_slots[i].data != NULL) == (i == 1), "only data slot 1 allocated"); }
+	/* Model never installed this list or started the poller, so release its test-owned memory. */
+	for (unsigned i = 0; i < SLOTS + 1; i++) {
+		if (probe_memory[i].address) { probe_release(kernel_map, probe_memory[i].address, probe_memory[i].size); }
+	}
+}
+static void probe_isolation(void) { probe_isolation_mode(1); }
+/* Startup blocks this mode earlier; the controller's own override must also be conservative. */
+static void probe_invalid_isolation(void) { probe_isolation_mode(-1); }
+static void
+probe_look_only(void)
+{
+	struct ufshc_loader offer = probe_offer();
+	CHECK(!ufshc_probe(&offer, true) && probe_allocations == 0 && probe_pollers == 0 && !hc_usable && doorbells == 0,
+	    "look-only does not allocate a standalone list or start a poller");
+}
+static void
+probe_rejected(void)
+{
+	struct ufshc_loader offer = probe_offer();
+	REG(UFSHC_HCE) = 0;
+	CHECK(!ufshc_probe(&offer, false) && probe_allocations == 0 && probe_pollers == 0 && !hc_usable && doorbells == 0,
+	    "rejected controller does not allocate a standalone list");
+}
+static void
+probe_allocation_failure(unsigned which)
+{
+	struct ufshc_loader offer = probe_offer();
+	boot_args = "ufs_native_slots=3";
+	probe_fail_at = which;
+	CHECK(!ufshc_probe(&offer, false) && probe_allocations == which && probe_frees + 1 == which && !hc_usable,
+	    "failed allocation %u releases all earlier list/data allocations", which);
+	CHECK(probe_pollers == 0 && doorbells == 0 && REG(UFSHC_UTRLBA) == UEFI_LO, "failed probe starts no poller and never installs its list");
+	for (unsigned i = 0; i < SLOTS + 1; i++) { CHECK(probe_memory[i].address == 0, "no live probe allocation"); }
+}
+static void probe_list_failure(void) { probe_allocation_failure(1); }
+static void probe_buffer_failure(void) { probe_allocation_failure(4); }
+static void
+probe_poller_failure(void)
+{
+	struct ufshc_loader offer = probe_offer();
+	boot_args = "ufs_native_slots=3";
+	refuse_poller = true;
+	CHECK(!ufshc_probe(&offer, false) && probe_allocations == 4 && probe_frees == 4 && !hc_usable,
+	    "poller creation failure frees list and all three buffers");
+	CHECK(probe_pollers == 1 && doorbells == 0 && REG(UFSHC_UTRLBA) == UEFI_LO, "failure does not install a list");
+	for (unsigned i = 0; i < SLOTS + 1; i++) { CHECK(probe_memory[i].address == 0, "no live probe allocation"); }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -634,6 +960,13 @@ main(int argc, char **argv)
 		{ "the_controller_refuses", the_controller_refuses }, { "proved", proved }, { "stuck_when_going_out", stuck_when_going_out }, { "reads_in_flight", reads_in_flight }, { "two_readers", two_readers }, { "a_slow_controller", a_slow_controller }, { "not_usable", not_usable },
 		{ "lost_when_going_out", lost_when_going_out }, { "a_short_read", a_short_read },
 		{ "cleared_slots_retired", cleared_slots_retired }, { "no_read_before_the_proof", no_read_before_the_proof },
+		{ "capacity_ten", capacity_ten }, { "capacity_sixteen", capacity_sixteen },
+		{ "capacity_retry", capacity_retry }, { "capacity_errors", capacity_errors },
+		{ "capacity_sense", capacity_sense }, { "capacity_headers", capacity_headers }, { "read_headers", read_headers },
+		{ "probe_isolation", probe_isolation }, { "probe_invalid_isolation", probe_invalid_isolation },
+		{ "probe_look_only", probe_look_only }, { "probe_rejected", probe_rejected },
+		{ "probe_list_failure", probe_list_failure }, { "probe_buffer_failure", probe_buffer_failure },
+		{ "probe_poller_failure", probe_poller_failure },
 	};
 
 	if (argc < 2) {

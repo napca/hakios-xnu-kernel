@@ -98,6 +98,10 @@ void	 lx_os_station_lost(int error);				/* the network joined is gone by itself 
  * is not up).
  */
 int	 lx_start(void);
+/* Linked-object identity, independent of the requested build setting. Old objects
+ * without this export resolve to NONE in XNU and cannot prepare/start a radio. */
+enum { LX_BACKEND_NONE = 0, LX_BACKEND_ATH10K = 10, LX_BACKEND_ATH11K = 11 };
+unsigned lx_backend_id(void);
 void	 lx_stop(void);
 int	 lx_transmit(const unsigned char *frame, unsigned long length);
 /* before lx_start(), if the kernel wants it early: take the memory the radio will be shown. 0, or an errno. */

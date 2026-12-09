@@ -81,6 +81,13 @@ CAMCC_SOURCES = ('pll0_even_source', 'pll0_odd_source', 'pll2_source')
 CPUFREQ_BLOCKS = ('epss', 'osm')
 CPUFREQ_EXTENT = {'epss': 0x324, 'osm': 0x924}
 
+# Passive WCN3990 wiring, deliberately separate from wifi.radio_model (0 is WCN6750).
+# These sections are not features, reservations or startup permissions.
+SNOC_CE_IRQS, SNOC_SUPPLIES = 12, 5
+RPROC_RANGES = ('wlan_msa', 'rmtfs', 'adsp', 'mpss', 'mba')
+CMD_DB_NAME = re.compile(r'[A-Za-z0-9_]{1,8}')
+SNOC_TEXT = re.compile(r'[A-Za-z0-9_.-]{1,63}')
+
 SOC_SCHEMA = {
     '': {'name': (str, True), 'description': (str, True)},
     'platform': {'io_base': (U64, False), 'io_size': (U64, False), 'gic_dist': (U64, True), 'gic_redist': (U64, True),
@@ -99,6 +106,10 @@ SOC_SCHEMA = {
     'adreno': {'gpu': (int, True), 'gmu': (int, True), 'gpucc': (int, True), 'cx_misc': (int, True), 'rscc': (int, False),
                'smmu': (int, True), 'pdc': (int, True), 'qfprom': (int, True), 'tsens': (int, False)},
     'pins': {'tlmm': (int, True)},
+    'wifi_snoc': {'model': (('wcn3990',), True), 'mmio_base': (U64, True), 'mmio_size': (U64, True),
+                  'ce_intids': ([int], True), 'irq_trigger': (('level-high',), True),
+                  'smmu_base': (U64, True), 'smmu_stream': ([int], True),
+                  'rf_clock': (CMD_DB_NAME, True), 'clock_name': (SNOC_TEXT, True)},
     'smmu': {'apps': (int, True), 'audio_stream': ([int], False), 'wifi_stream': ([int], False),
              'camera_stream': ([int], False)},
     'camera': {'camcc': (int, True), 'ife': (int, True), 'csid': (int, True), 'csiphy': (int, True),
@@ -126,7 +137,17 @@ CAMERA_SENSOR = {'name': (str, True), 'chip': (CAMERA_CHIPS, True), 'cci': ([int
                  'vana': (SUPPLY, False), 'vdig': (SUPPLY, False), 'vio': (SUPPLY, False),
                  'focus_motor': (('dw9800',), False), 'focus_supply': (FOCUS_SUPPLY, False), 'upside_down': (bool, False)}
 CAMERA_SENSORS_MOST = 4         # (struct hakios_board's room)
+# The registers an Adreno of the A630 family (the SDM845's) has where the A660 family has none, in struct
+# hakios_board's gpu { } (board/board.h); a board gives them as gpu { a630-KEY }, and the driver has the
+# SM7325's places for those not given
+A630_PLACES = ('pll_vote', 'pll_vote_bit', 'ddrss_gpu_axi_cbcr', 'gcc_debug_mux', 'gcc_debug_div', 'gcc_debug_cbcr',
+               'gpucc_pll0_mode', 'gpucc_pll1_mode', 'gpucc_cxo_aon_cbcr', 'gpucc_gx_sw_reset', 'gpucc_gx_gdscr',
+               'gpucc_gx_gmu_cbcr', 'gpucc_cx_gdscr', 'gpucc_ahb_cbcr', 'gpucc_cx_gmu_cbcr', 'gpucc_cxo_cbcr',
+               'gpucc_gmu_rcgr', 'gpucc_cb_cbcr', 'gpucc_hub_aon_cbcr', 'gpucc_hub_rcgr', 'gpucc_hub_cx_int_cbcr',
+               'gpucc_cx_hw_ctrl', 'gpucc_gx_domain_misc', 'gpucc_smmu_vote_cbcr', 'gpucc_debug_mux',
+               'gpucc_debug_div', 'gpucc_debug_cbcr', 'smmu_size')
 BOARD_SCHEMA = {
+    'haptic_spmi': {'peripheral': (int, True)},
     '': {'name': (str, True), 'description': (str, True), 'soc': (str, True), 'features': ([str], True)},
     'backlight': {'type': (('dcs', 'soft', 'wled', 'none'), True), 'panel_mode': (('command', 'video'), False),
                   'min': (int, False), 'max': (int, False), 'restore': (int, False), 'bytes': (int, False),
@@ -158,19 +179,26 @@ BOARD_SCHEMA = {
     'rtc': {'peripheral': (int, True), 'name': (str, False)},
     'adsp': {'firmware': (str, True), 'memory': (int, True), 'memory_size': (int, True),
              'charge_counter_divisor': (int, False)},
-    'gpu': {'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
-            'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
-            'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
-            'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
-            'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
-            'alt_model': (str, False), 'alt_bins': ([int], False)},
+    # where an Adreno of the A630 family (the SDM845's) keeps registers the A660 family keeps elsewhere: only a board
+    # with an a630 chip_id (0x060300xx) gives any of them; the driver has the SM7325's places for the rest
+    'gpu': {**{'model': (str, True), 'chip_id': (int, True), 'firmware': (str, True), 'gmem_kb': (int, True),
+               'primitive_fifo': (int, True), 'hang_cycles': (int, True), 'uche_cmdq_config': (int, False),
+               'speed_fuse': (int, True), 'gaming_fuse': (int, True), 'highest_bank_bit': (int, True),
+               'gcc_debug_gpucc': (int, True), 'zap_must_authenticate': (bool, False),
+               'speeds_khz': ([int], True), 'speed_levels': ([int], True), 'default_speed': (int, True),
+               'alt_model': (str, False), 'alt_bins': ([int], False)},
+            **{f'a630_{key}': (int, False) for key in A630_PLACES}},
     'mic': {'codec_reset': (int, True)},
     'camera': {'pmic_pins': ([int], True), 'pmic_reset': (int, True), 'sensors': ([CAMERA_SENSOR], True), 'test_sensor': (str, False),
                'darwin_sensor': (str, False), 'darwin_front': (str, False)},
     'screen': {'statusbar_leading_shift': (int, True), 'flip_region': (int, False)},
     'wifi': {'radio_model': (int, True), 'early_pool_mb': (int, False), 'dsp_memory': (int, False),
              'board_data': (str, False), 'regdb': (str, False),
-             'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
+              'dsp_memory_size': (int, False), 'pins': ([int], False), 'supplies': ([str], False)},
+    'wifi_snoc': {'supplies': ([str], True), 'supply_min_uv': ([int], True), 'supply_max_uv': ([int], True),
+                  'calibration_variant': (SNOC_TEXT, True),
+                  'host_cap_policy': (('standard', 'skip', '8bit'), True)},
+    'remoteproc_memory': {key: (U64, True) for name in RPROC_RANGES for key in (name, name + '_size')},
     'storage': {'type_guid': (str, True), 'unique_guid': (str, True), 'first_lba': (U64, True), 'last_lba': (U64, True),
                 'write_first': (U64, True)},
     'loader': {'fb_base': (U64, False), 'log_other_cpu': (bool, False), 'uefi_charger': (bool, False)},
@@ -459,9 +487,9 @@ def status_text(name, board, soc):
     return as_written('\n'.join(out))
 
 
-def check_table(where, table, schema, problems):
+def check_table(where, table, schema, problems, allow_sections=False):
     for key, value in table.items():
-        if isinstance(value, dict):
+        if allow_sections and isinstance(value, dict):
             continue
         if key not in schema:
             problems.add(where, f'unknown key "{key}" (known: {", ".join(sorted(schema))})')
@@ -499,11 +527,14 @@ def check_table(where, table, schema, problems):
 
 def check_file(path, data, schema, problems):
     rel = shown(path)
-    check_table(rel, data, schema[''], problems)
+    check_table(rel, data, schema[''], problems, allow_sections=True)
     for section, value in data.items():
         if not isinstance(value, dict):
             continue
-        if section not in schema:
+        if section in schema['']:
+            # A scalar root property disguised as a node must not bypass its type check.
+            check_table(rel, {section: value}, {section: schema[''][section]}, problems)
+        elif section not in schema:
             problems.add(rel, f'unknown section [{section}] (known: {", ".join(s for s in schema if s)})')
         else:
             check_table(f'{rel} [{section}]', value, schema[section], problems)
@@ -556,16 +587,16 @@ def bluetooth_problems(where, bt, problems):
     offsets = bt['clocks'] + [bt['clock_source'], bt['vote_register']]
     if len(bt['clocks']) != 3 or len(set(offsets)) != 5 or any(not 0 < n < 0x60000 or n & 3 for n in offsets) or bt['clock_source'] > 0x5ffec:
         problems.add(where, 'clocks, clock_source and vote_register are distinct aligned GCC offsets below 0x60000')
-    if len(bt['votes']) != 5 or len(set(bt['votes'])) != 5 or any(not 0 <= n < 32 for n in bt['votes']):
-        problems.add(where, 'votes are five distinct bit numbers, 0 to 31')
-    pins = bt['uart_pins'] + [bt['sw_ctrl']]
-    if len(bt['uart_pins']) != 4 or len(set(pins)) != 5 or any(not 0 <= n <= 255 for n in pins):
-        problems.add(where, 'uart_pins (CTS RTS TX RX) and sw_ctrl are five distinct TLMM pins, 0 to 255')
+    if len(bt['votes']) != 5 or (bt['enable_ppid'] != 0 and len(set(bt['votes'])) != 5) or any(not 0 <= n < 32 for n in bt['votes']):
+        problems.add(where, 'votes are five bit numbers, 0 to 31')
+    pins = bt['uart_pins'] + ([bt['sw_ctrl']] if bt['enable_ppid'] != 0 else [])
+    if len(bt['uart_pins']) != 4 or len(set(pins)) != len(pins) or any(not 0 <= n <= 255 for n in pins):
+        problems.add(where, 'uart_pins (CTS RTS TX RX) and sw_ctrl are distinct TLMM pins, 0 to 255')
     if not 1 <= bt['uart_function'] <= 15:
         problems.add(where, 'uart_function is a TLMM alternate function, 1 to 15')
-    if not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88:
-        problems.add(where, 'enable_ppid is a PMIC GPIO PPID (sid << 8 | base >> 8)')
-    names = bt['supplies'] + [bt['rf_clock']]
+    if bt['enable_ppid'] != 0 and (not 0 < bt['enable_ppid'] <= 0xfff or bt['enable_ppid'] & 0xff < 0x88):
+        problems.add(where, 'enable_ppid is 0 (WCN3990 pulse) or a PMIC GPIO PPID (sid << 8 | base >> 8)')
+    names = bt['supplies'] + ([bt['rf_clock']] if bt['rf_clock'] else [])
     if not 1 <= len(bt['supplies']) <= 8 or len(names) != len(set(names)) or any(not re.fullmatch(r'[A-Za-z0-9_]{1,8}', n) for n in names):
         problems.add(where, 'supplies and rf_clock are distinct command database names, 1 to 8 characters; at most eight supplies')
     if len(bt['supplies']) != len(bt['supply_mv']) or any(not 1 <= n <= 5000 for n in bt['supply_mv']):
@@ -575,6 +606,77 @@ def bluetooth_problems(where, bt, problems):
             problems.add(where, f'{key} is a file or directory name of the small image: letters, digits, dot, dash, underscore')
     if ('nvm' in bt or 'firmware' in bt) and 'rampatch' not in bt:
         problems.add(where, 'nvm and firmware go with rampatch: the configuration is sent after the patch')
+
+
+def range_valid(base, size):
+    return base > 0 and size > 0 and (base | size) & 0xfff == 0 and size <= 0xffffffffffffffff - base
+
+
+def ranges_overlap(a, b):
+    return a[0] < b[0] + b[1] and b[0] < a[0] + a[1]
+
+
+def section_typed(section, schema):
+    """Semantic checks below must not index malformed/missing values after a schema error."""
+    if not isinstance(section, dict):
+        return False
+    problems = Problems()
+    check_table('', section, schema, problems)
+    return not problems
+
+
+def snoc_soc_problems(where, radio, problems):
+    if not section_typed(radio, SOC_SCHEMA['wifi_snoc']):
+        return
+    mmio = (radio['mmio_base'], radio['mmio_size'])
+    smmu = (radio['smmu_base'], 4096)
+    if not range_valid(*mmio) or not range_valid(*smmu) or ranges_overlap(mmio, smmu):
+        problems.add(where, 'mmio_base/mmio_size and smmu_base must be nonzero, non-overlapping page ranges without 64-bit overflow')
+    irqs = radio['ce_intids']
+    if len(irqs) != SNOC_CE_IRQS or len(set(irqs)) != len(irqs) or any(not 32 <= n <= 1019 for n in irqs):
+        problems.add(where, 'ce_intids must describe all 12 distinct wired GIC SPI INTIDs (32 to 1019), not synthetic vectors')
+    stream = radio['smmu_stream']
+    if len(stream) != 2 or not 0 < stream[0] <= 0x7fff or not 0 <= stream[1] <= 0x7fff or stream[0] & stream[1]:
+        problems.add(where, 'smmu_stream is a nonzero 15-bit SID and a 15-bit mask, with no SID bits inside the mask')
+
+
+def passive_peripheral_problems(where, board, soc, problems):
+    where = str(where)
+    memory = board.get('remoteproc_memory')
+    ranges = []
+    if section_typed(memory, BOARD_SCHEMA['remoteproc_memory']):
+        for name in RPROC_RANGES:
+            item = (memory[name], memory[name + '_size'])
+            if not range_valid(*item):
+                problems.add(where + ' [remoteproc_memory]', f'{name} and {name}_size must form a nonzero page range without 64-bit overflow')
+            for other, previous in ranges:
+                if ranges_overlap(item, previous):
+                    problems.add(where + ' [remoteproc_memory]', f'{name} overlaps {other}')
+            ranges.append((name, item))
+    radio = board.get('wifi_snoc')
+    if radio is None:
+        return
+    if 'wifi_snoc' not in soc:
+        problems.add(where, '[wifi_snoc] in the board file needs [wifi_snoc] in soc.dtsi')
+    if memory is None:
+        problems.add(where, '[wifi_snoc] needs [remoteproc_memory] placements (not allocator reservations)')
+    if 'wifi' in board or 'wifi-wcn6750' in board.get('features', []):
+        problems.add(where, '[wifi_snoc] cannot also select the existing [wifi]/wifi-wcn6750 backend')
+    if section_typed(radio, BOARD_SCHEMA['wifi_snoc']):
+        names, low, high = radio['supplies'], radio['supply_min_uv'], radio['supply_max_uv']
+        if len(names) != SNOC_SUPPLIES or len(set(names)) != len(names) or any(not CMD_DB_NAME.fullmatch(n) for n in names):
+            problems.add(where + ' [wifi_snoc]', 'supplies must be five distinct command database names, in cx-mx/xo/rfa/ch0/ch1 order')
+        if len(low) != SNOC_SUPPLIES or len(high) != SNOC_SUPPLIES or any(not 0 < a <= b <= 5000000 for a, b in zip(low, high)):
+            problems.add(where + ' [wifi_snoc]', 'supply_min_uv/supply_max_uv must be five microvolt ranges, 1 to 5000000 (no mV rounding)')
+        if section_typed(soc.get('wifi_snoc'), SOC_SCHEMA['wifi_snoc']):
+            wire = soc['wifi_snoc']
+            if wire['rf_clock'] in names:
+                problems.add(where + ' [wifi_snoc]', 'rf_clock must not alias a supply')
+    if section_typed(soc.get('wifi_snoc'), SOC_SCHEMA['wifi_snoc']):
+        wire = soc['wifi_snoc']
+        for name, item in ranges:
+            if ranges_overlap(item, (wire['mmio_base'], wire['mmio_size'])) or ranges_overlap(item, (wire['smmu_base'], 4096)):
+                problems.add(where + ' [remoteproc_memory]', f'{name} overlaps Wi-Fi MMIO/SMMU')
 
 
 def load_soc(path, problems):
@@ -588,6 +690,7 @@ def load_soc(path, problems):
         problems.add(shown(path), str(error))
         return None
     check_file(path, data, SOC_SCHEMA, problems)
+    snoc_soc_problems(f'{shown(path)} [wifi_snoc]', data.get('wifi_snoc'), problems)
     lpass = data.get('lpass')
     if isinstance(lpass, dict) and isinstance(lpass.get('swr_tx_pins'), list) and isinstance(lpass.get('swr_tx_slew'), list):
         pins, slew = lpass['swr_tx_pins'], lpass['swr_tx_slew']
@@ -654,6 +757,7 @@ def load(problems=None):
             for need in feature_needs(feature, data, soc):
                 problems.add(rel, f'feature "{feature}" needs {need}')
         boards[name] = data
+        passive_peripheral_problems(rel, data, soc, problems)
         if not well_formed:
             continue
         light = data.get('backlight', {})
@@ -675,6 +779,12 @@ def load(problems=None):
             if clocks_missing(soc):
                 problems.add(rel, f'backlight type "dcs" needs {clocks_missing(soc)} in [clocks] of soc.dtsi')
         motor = data.get('haptic')
+        spmi_motor = data.get('haptic_spmi')
+        if spmi_motor is not None:
+            if not 0 < spmi_motor['peripheral'] <= 0xfff:
+                problems.add(f'{rel} [haptic-spmi]', 'peripheral must be slave << 8 | peripheral, 1..0xfff')
+            if 'spmi' not in soc:
+                problems.add(f'{rel} [haptic-spmi]', 'identification needs [spmi] in soc.dtsi')
         if motor is not None:
             wires = [motor[key] for key in ('sda', 'scl', 'reset', 'interrupt')]
             if any(not 0 <= pin <= 255 for pin in wires) or len(set(wires)) != len(wires):
@@ -1072,6 +1182,9 @@ def table_text(socs, boards):
             name = f', .name = {c_string(clock["name"])}' if 'name' in clock else ''
             out.append(f'\t\t.rtc = {{ .peripheral = {clock["peripheral"]:#05x}{name} }},')
         motor = board.get('haptic')
+        spmi_motor = board.get('haptic_spmi')
+        if spmi_motor:
+            out.append(f'\t\t.haptic_spmi = {{ .peripheral = {spmi_motor["peripheral"]:#05x} }},')
         if motor:
             out.append(f'\t\t.haptic = {{ .sda = {motor["sda"]}, .scl = {motor["scl"]}, .reset = {motor["reset"]}, '
                        f'.interrupt = {motor["interrupt"]}, .f0_calibration = {motor["f0_calibration"]:#04x} }},')
@@ -1158,7 +1271,28 @@ def table_text(socs, boards):
                        f'.dsp_memory = {radio.get("dsp_memory", 0):#010x}, .dsp_memory_size = {radio.get("dsp_memory_size", 0):#010x},\n\t\t\t'
                        f'.pin = {{ {", ".join(str(pin) for pin in radio.get("pins", [-1, -1, -1]))} }}, '
                        f'.supply = {{ {supplies} }},\n\t\t\t'
-                       f'.board_data = {c_string(radio.get("board_data", "board.bin"))}, .regdb = {c_string(radio.get("regdb", "regdb.bin"))} }},')
+                        f'.board_data = {c_string(radio.get("board_data", "board.bin"))}, .regdb = {c_string(radio.get("regdb", "regdb.bin"))} }},')
+        snoc = board.get('wifi_snoc')
+        if snoc:
+            wire = soc['wifi_snoc']
+            policy = {'standard': 'STANDARD', 'skip': 'SKIP', '8bit': '8BIT'}[snoc['host_cap_policy']]
+            out += ['\t\t/* Passive placements/wiring only; no feature bit, reservation or readiness. */',
+                    '\t\t.wifi_snoc = {',
+                    f'\t\t\t.present = 1, .model = HAKIOS_SNOC_WCN3990, .irq_trigger = HAKIOS_IRQ_LEVEL_HIGH, .host_cap_policy = HAKIOS_HOST_CAP_{policy},',
+                    f'\t\t\t.mmio_base = {wire["mmio_base"]:#x}ULL, .mmio_size = {wire["mmio_size"]:#x}ULL, .smmu_base = {wire["smmu_base"]:#x}ULL,',
+                    f'\t\t\t.ce_intids = {{ {", ".join(str(n) for n in wire["ce_intids"])} }},',
+                    f'\t\t\t.sid = {wire["smmu_stream"][0]:#x}, .sid_mask = {wire["smmu_stream"][1]:#x},',
+                    f'\t\t\t.rf_clock = {c_string(wire["rf_clock"])}, .clock_name = {c_string(wire["clock_name"])}, .calibration_variant = {c_string(snoc["calibration_variant"])},',
+                    '\t\t\t.supplies = {']
+            for name, low, high in zip(snoc['supplies'], snoc['supply_min_uv'], snoc['supply_max_uv']):
+                out.append(f'\t\t\t\t{{ .name = {c_string(name)}, .min_uv = {low}, .max_uv = {high} }},')
+            out += ['\t\t\t},', '\t\t},']
+        memory = board.get('remoteproc_memory')
+        if memory:
+            out.append('\t\t.remoteproc_memory = {')
+            for name in RPROC_RANGES:
+                out.append(f'\t\t\t.{name} = {{ .base = {memory[name]:#x}ULL, .size = {memory[name + "_size"]:#x}ULL }},')
+            out.append('\t\t},')
         cameras = board.get('camera')
         if cameras:
             names = [sensor['name'] for sensor in cameras['sensors']]
@@ -1205,6 +1339,10 @@ def table_text(socs, boards):
                 f'\t\t\t.speed_levels = {{ {", ".join(str(v) for v in gpu["speed_levels"])} }},',
                 '\t\t},',
             ]
+            a630 = [k for k in gpu if k.startswith('a630_')]
+            if a630:
+                # where an A630 keeps its registers (board/board.h): the schema's order, the keys the board gives
+                out[-1:-1] = [f'\t\t\t.a630_{key[len("a630_"):]} = {gpu[key]:#x},' for key in a630]
         if has_thermal:
             floors = ', '.join(str(v) for v in thermal.get('floor_mhz', [])) or '0'
             out += [

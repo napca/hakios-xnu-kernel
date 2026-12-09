@@ -621,6 +621,12 @@ lx_os_station_lost(int error)
 /* ---- the driver ---------------------------------------------------------------------------------------- */
 
 /* The object has its own; this is the one of a kernel built without it. */
+__attribute__((weak)) unsigned
+lx_backend_id(void)
+{
+	return LX_BACKEND_NONE;
+}
+
 __attribute__((weak)) int
 lx_start(void)
 {
@@ -646,9 +652,29 @@ lx_transmit(__unused const unsigned char *frame, __unused unsigned long length)
 	return ENXIO;
 }
 
+static bool
+lx_backend_matches_board(void)
+{
+	const struct hakios_board *board = hakios_board();
+	unsigned wanted = LX_BACKEND_NONE;
+	unsigned linked = lx_backend_id();
+	if (board != NULL) {
+		if (board->wifi_snoc.present == 1 && board->wifi_snoc.model == HAKIOS_SNOC_WCN3990)
+			wanted = LX_BACKEND_ATH10K;
+		else if ((board->features & HAKIOS_HAS_WIFI_WCN6750) != 0 || board->wifi.radio_model == 1)
+			wanted = LX_BACKEND_ATH11K;
+	}
+	if (wanted == LX_BACKEND_NONE || linked != wanted) {
+		say("lx: backend mismatch: linked %u, board requires %u; no prepare/start\n", linked, wanted);
+		return false;
+	}
+	return true;
+}
+
 int
 hakios_lx_start(void)
 {
+	if (!lx_backend_matches_board()) return ENXIO;
 	return lx_start();
 }
 
@@ -661,5 +687,6 @@ hakios_lx_stop(void)
 int
 hakios_lx_prepare(void)
 {
+	if (!lx_backend_matches_board()) return ENXIO;
 	return lx_prepare();
 }

@@ -96,6 +96,7 @@ static unsigned tap_waveform = 1;               /* the waveform a tap plays: 1, 
 HAKIOS_DEFINE_SAY(!leaving && ml_get_interrupts_enabled())
 
 #include "mmio.h"
+#include "spmi.h"
 #include "time.h"
 
 #define wait_ms(ms)             hakios_wait_ms((ms), leaving)   /* (spun on the way out) */
@@ -993,15 +994,189 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/* ---- PMI8998 SPMI haptics (0x3c0, type 0x15 subtype 0x9, beryllium) --------------------------------- */
+
+#define HAP_REG_EN_CTL1         0x46u
+#define HAP_REG_EN_CTL2         0x4cu
+#define HAP_REG_SEL             0x53u
+#define HAP_REG_VMAX_CFG        0x54u
+#define HAP_REG_ILIM_CFG        0x58u
+#define HAP_REG_PLAY            0x62u
+
+static vm_offset_t spmi_hap_write;
+static bool spmi_hap_broken;
+
+static bool
+spmi_hap_put(uint8_t reg, uint8_t val)
+{
+	const char *err;
+	if (spmi_hap_write == 0) return false;
+	hakios_spmi_lock();
+	err = hakios_spmi_write(spmi_hap_write, reg, val);
+	hakios_spmi_unlock();
+	if (err != NULL) {
+		spmi_hap_broken = true;
+		say("haptic: spmi write %#x=%#x failed (%s)\n", reg, val, err);
+		return false;
+	}
+	return true;
+}
+
+static void
+spmi_hap_tap(uint32_t ms)
+{
+	if (leaving || spmi_hap_broken) return;
+	if (!spmi_hap_put(HAP_REG_EN_CTL1, 0x80u) || !spmi_hap_put(HAP_REG_PLAY, 0x80u)) {
+		/* A partial start must not leave the motor enabled. */
+		(void)spmi_hap_put(HAP_REG_PLAY, 0x00u);
+		(void)spmi_hap_put(HAP_REG_EN_CTL1, 0x00u);
+		return;
+	}
+	wait_ms(ms);
+	(void)spmi_hap_put(HAP_REG_PLAY, 0x00u);
+	(void)spmi_hap_put(HAP_REG_EN_CTL1, 0x00u);
+}
+
+/* Publish the same PCM sink as the AW backend, but only after SPMI setup.
+ * The writer only accumulates PCM; all motor I/O stays on this worker. */
+static bool
+spmi_hap_endpoint(void)
+{
+	int major = cdevsw_add(-1, &haptic_cdevsw);
+	if (major < 0) return false;
+	if (devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
+	    0666, "hakios-haptic") == NULL) {
+		(void)cdevsw_remove(major, &haptic_cdevsw);
+		return false;
+	}
+	HakiosHapticsReady();
+	say("haptic: spmi: Darwin actuator PCM endpoint ready\n");
+	return true;
+}
+
+static void
+spmi_haptic_thread(__unused void *parameter, __unused wait_result_t wr)
+{
+	struct hakios_spmi arb;
+	uint16_t peripheral = hakios_board()->haptic_spmi.peripheral;
+	uint32_t chan = UINT32_MAX;
+
+	if (!hakios_spmi_map(&arb)) {
+		say("haptic: spmi: no arbiter\n");
+		thread_terminate(current_thread());
+		return;
+	}
+	for (uint32_t n = 0; n < arb.channels; n++) {
+		uint32_t map = hakios_spmi_channel_map(&arb, n);
+		if (map != 0 && SPMI_ID_OF(map) == peripheral) {
+			chan = n;
+			break;
+		}
+	}
+	if (chan == UINT32_MAX) {
+		say("haptic: spmi: peripheral %#x absent\n", peripheral);
+		thread_terminate(current_thread());
+		return;
+	}
+	uint8_t identity[2] = { 0, 0 };
+	const char *err;
+	hakios_spmi_lock();
+	err = hakios_spmi_read(hakios_spmi_observer(&arb, chan), 0x04, identity, 2);
+	hakios_spmi_unlock();
+	if (err != NULL || identity[0] != 0x15u || identity[1] != 0x09u) {
+		say("haptic: spmi: peripheral %#x unexpected identity (%#x %#x, %s)\n",
+		    peripheral, identity[0], identity[1], err ? err : "ok");
+		thread_terminate(current_thread());
+		return;
+	}
+	spmi_hap_write = hakios_spmi_map_write(&arb, chan);
+	if (spmi_hap_write == 0) {
+		say("haptic: spmi: cannot map write channel %u\n", chan);
+		thread_terminate(current_thread());
+		return;
+	}
+	say("haptic: spmi: PMI8998 haptics %#x ch %u ready (level %u)\n", peripheral, chan, level);
+	if (level >= 3) {
+		/* 2812 mV (qcom,vmax-mv on beryllium) -> 2812 / 116 = 0x18; 800 mA ilim -> 0x01; direct mode */
+		if (!spmi_hap_put(HAP_REG_SEL, 0x00u) ||
+		    !spmi_hap_put(HAP_REG_VMAX_CFG, 0x18u) ||
+		    !spmi_hap_put(HAP_REG_ILIM_CFG, 0x01u) ||
+		    !spmi_hap_put(HAP_REG_EN_CTL2, 0x01u)) goto done;
+	}
+	if (level >= 4) {
+		spmi_hap_tap(80);
+		if (spmi_hap_broken) goto done;
+		say("haptic: spmi: test tap done\n");
+	}
+	if (level == 5) {
+		uint64_t last_seen = 0;
+		if (leaving || !spmi_hap_endpoint()) goto done;
+		while (!leaving && !spmi_hap_broken) {
+			uint64_t at = __atomic_load_n(&onset_us, __ATOMIC_ACQUIRE);
+			/* One bounded tap per waveform, not per PCM write. */
+			if (at != 0 && at != last_seen && now_us() - at < ACTIVE_US) {
+				last_seen = at;
+				spmi_hap_tap(50);
+				taps++;
+			}
+			wait_ms(4);
+		}
+	}
+done:
+	if (level >= 3) {
+		(void)spmi_hap_put(HAP_REG_PLAY, 0);
+		(void)spmi_hap_put(HAP_REG_EN_CTL1, 0);
+	}
+	if (level == 5) HakiosHapticsGone();
+	thread_terminate(current_thread());
+}
+
 void
 hakios_haptic_init(void)
 {
 	thread_t thread;
+	uint32_t identify = 0;
+
+	/* An observer read is not motor enable. Never borrow the AW86927 path's
+	 * write operations or Dipper's 3100mV calibration for this peripheral. */
+	if (PE_parse_boot_argn("haptic_identify", &identify, sizeof(identify)) && identify == 1) {
+		struct hakios_spmi arb;
+		uint16_t peripheral = hakios_board()->haptic_spmi.peripheral;
+		if (peripheral == 0 || peripheral > 0xfff || !hakios_spmi_map(&arb)) {
+			say("haptic: SPMI identification unavailable (board resource or mapping)\n");
+			return;
+		}
+		for (uint32_t n = 0; n < arb.channels; n++) {
+			uint32_t map = hakios_spmi_channel_map(&arb, n);
+			if (map != 0 && SPMI_ID_OF(map) == peripheral) {
+				uint8_t identity[2] = { 0, 0 };
+				const char *error;
+				hakios_spmi_lock();
+				error = hakios_spmi_read(hakios_spmi_observer(&arb, n), 0x04, identity, 2);
+				hakios_spmi_unlock();
+				if (error != NULL) say("haptic: SPMI identification failed: %s\n", error);
+				else say("haptic: SPMI peripheral %#x channel %u type %#x subtype %#x; read-only, playback unavailable\n",
+				    peripheral, n, identity[0], identity[1]);
+				return;
+			}
+		}
+		say("haptic: SPMI peripheral %#x absent from arbiter map\n", peripheral);
+		return;
+	}
 
 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	if (level > 5) {
+		level = 5;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
+		if (hakios_board()->haptic_spmi.peripheral != 0) {
+			if (kernel_thread_start(spmi_haptic_thread, NULL, &thread) == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			}
+			return;
+		}
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
 		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
 		level = 0;
@@ -1043,6 +1218,11 @@ hakios_haptic_init(void)
 void
 hakios_haptic_quiesce(void)
 {
+	if (spmi_hap_write != 0) {
+		leaving = true;
+		(void)spmi_hap_put(HAP_REG_PLAY, 0);
+		(void)spmi_hap_put(HAP_REG_EN_CTL1, 0);
+	}
 	if (released && tlmm != 0) {
 		leaving = true;
 		reset_pin(false);

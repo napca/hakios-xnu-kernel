@@ -1,18 +1,37 @@
 /*
  * The one check every command of the kernel's own UFS driver passes before it goes into a slot of the
- * controller (drivers/board/ufshc.c, hc_refusal()), as it is. That driver only ever reads:
- * the whitelist is what makes it so, and a mistake in it would let a write reach the phone's flash. So
+ * controller (drivers/board/ufshc.c, hc_refusal()), as it is. The read whitelist never allows writes;
+ * the separate write whitelist requires an explicit immutable window. A mistake could write flash. So
  * besides the driver's own cases (which it tries on the phone before its first command), every SCSI
  * operation is tried here with every flag and data direction: nothing that writes, or that is not on the
- * short list of reads, ever passes. And what a command's answer must be for the driver to take it.
+ * short list of reads, ever passes the read list. Writes are checked separately, including through
+ * the combined gate with a window on another LUN. And what a command's answer must be to take it.
  *
  *   ufs_whitelist_test SCENARIO
  */
 #include "fakekernel.h"
 
+/* Hold both first setters just before taking the driver's lock: catches check-before-lock replacement. */
+static void window_test_lock(struct fake_lock *lock);
+#undef lck_mtx_lock
+#define lck_mtx_lock(lock) window_test_lock(lock)
 #pragma GCC diagnostic ignored "-Wunused-function"
 #pragma GCC diagnostic ignored "-Wformat"
 #include "board/ufshc.c"
+#undef lck_mtx_lock
+#define lck_mtx_lock(lock) pthread_mutex_lock(&(lock)->mutex)
+
+static pthread_barrier_t window_gate;
+static bool window_gate_enabled;
+
+static void
+window_test_lock(struct fake_lock *lock)
+{
+	if (lock == &hc_lock && window_gate_enabled) {
+		(void)pthread_barrier_wait(&window_gate);
+	}
+	(void)pthread_mutex_lock(&lock->mutex);
+}
 
 /* the controller itself is not part of this: what would reach it stops the test */
 static void __attribute__((noreturn))
@@ -261,6 +280,155 @@ a_write_not_placed(void)
 	CHECK(slot_ucd[0] == 0xeeeeeeeeu && slot_utrd[0] == 0xeeeeeeeeu, "and the slot untouched");
 }
 
+static void
+write_window(void)
+{
+	struct hc_cmd c;
+
+	CHECK(hc_write_selftest(), "the strict write list's own cases");
+	CHECK(ufshc_set_write_window(8, 1000, 2000) == EINVAL &&
+	    ufshc_set_write_window(0xc4, 1000, 2000) == EINVAL &&
+	    ufshc_set_write_window(4, 2000, 1000) == EINVAL &&
+	    ufshc_set_write_window(4, 1000, 1000) == EINVAL &&
+	    ufshc_set_write_window(4, 1000, UINT64_MAX) == EINVAL && hc_write_end == 0,
+	    "invalid windows authorize nothing");
+	ufshc_set_luns(0xff);
+	hc_make_write(&c, 4, 3, 1000, 1);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "discovery read mask alone permits no write");
+	CHECK(ufshc_set_write_window(4, 1000, 2000) == 0 &&
+	    ufshc_set_write_window(4, 1000, 2000) == 0, "explicit cross-LUN window is idempotent");
+	CHECK(ufshc_set_write_window(0, 1000, 2000) == EPERM &&
+	    ufshc_set_write_window(4, 999, 2000) == EPERM &&
+	    ufshc_set_write_window(4, 1000, 2001) == EPERM,
+	    "cannot move, widen or change the window's LUN");
+	CHECK(hc_write_lun == 4 && hc_write_first == 1000 && hc_write_end == 2000, "original bounds preserved");
+	CHECK(ufshc_permitted(c.upiu, c.dw0), "write on authorized unit and extent passes");
+	CHECK(hc_refusal(c.upiu, c.dw0, 0xff, false) != NULL && hc_refusal(c.upiu, c.dw0, 0xff, true) != NULL,
+	    "write never passes read-only gate, including the UEFI proof gate");
+	ufshc_set_luns(0);
+	CHECK(ufshc_permitted(c.upiu, c.dw0), "read mask and write window are independent");
+}
+
+static void
+write_isolation(void)
+{
+	struct hc_cmd c;
+	struct hc_slot s;
+
+	ufshc_set_luns(0xff);
+	CHECK(ufshc_set_write_window(4, 1000, 2000) == 0, "oops window on LUN 4");
+	for (unsigned lun = 0; lun < 256; lun++) {
+		hc_make_write(&c, (uint8_t)lun, 3, 1000, 1);
+		CHECK(ufshc_permitted(c.upiu, c.dw0) == (lun == 4), "WRITE(10) to LUN %#x", lun);
+		hc_make_sync(&c, (uint8_t)lun, 3);
+		CHECK(ufshc_permitted(c.upiu, c.dw0) == (lun == 4), "flush to LUN %#x", lun);
+	}
+	for (unsigned n = 0; n < 5; n++) {
+		static const uint32_t lbas[] = { 999, 1000, 1999, 2000, UINT32_MAX };
+		hc_make_write(&c, 4, 3, lbas[n], 1);
+		CHECK(ufshc_permitted(c.upiu, c.dw0) == (n == 1 || n == 2), "write boundary %u", lbas[n]);
+	}
+	hc_make_write(&c, 4, 3, 1999, 2);
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "write straddling window end refused");
+	s = a_slot();
+	hc_make_write(&c, 0, 3, 1000, 1);
+	CHECK(hc_place(&s, &c, 4096) == EPERM && slot_ucd[0] == 0xeeeeeeeeu && slot_utrd[0] == 0xeeeeeeeeu,
+	    "same extent on different LUN cannot reach descriptor");
+	hc_make_write(&c, 4, 3, 1000, 1);
+	CHECK(hc_place(&s, &c, 4096) == 0, "authorized write alone may reach descriptor");
+}
+
+struct window_request {
+	uint8_t lun;
+	uint64_t first, end;
+	int error;
+};
+
+static void *
+window_setter(void *arg)
+{
+	struct window_request *r = arg;
+
+	r->error = ufshc_set_write_window(r->lun, r->first, r->end);
+	return NULL;
+}
+
+static void
+write_window_race(void)
+{
+	struct window_request requests[] = { { 4, 1000, 2000, -1 }, { 0, 3000, 4000, -1 } };
+	pthread_t threads[2];
+	struct hc_cmd c;
+	unsigned winner;
+
+	if (pthread_barrier_init(&window_gate, NULL, 2) != 0) {
+		CHECK(false, "could not initialize the first-setter gate");
+		return;
+	}
+	window_gate_enabled = true;
+	for (unsigned i = 0; i < 2; i++) {
+		/* A missing peer cannot pass the barrier; stop rather than leave a worker blocked. */
+		if (pthread_create(&threads[i], NULL, window_setter, &requests[i]) != 0) {
+			fprintf(stderr, "FAIL: could not create a window setter\n");
+			exit(1);
+		}
+	}
+	for (unsigned i = 0; i < 2; i++) {
+		(void)pthread_join(threads[i], NULL);
+	}
+	window_gate_enabled = false;
+	(void)pthread_barrier_destroy(&window_gate);
+	CHECK((requests[0].error == 0 && requests[1].error == EPERM) ||
+	    (requests[1].error == 0 && requests[0].error == EPERM), "exactly one first window wins: %d, %d",
+	    requests[0].error, requests[1].error);
+	winner = requests[0].error == 0 ? 0 : 1;
+	CHECK(hc_write_lun == requests[winner].lun && hc_write_first == requests[winner].first &&
+	    hc_write_end == requests[winner].end, "winner's complete window remains immutable");
+	for (unsigned i = 0; i < 2; i++) {
+		hc_make_write(&c, requests[i].lun, 3, (uint32_t)requests[i].first, 1);
+		CHECK(ufshc_permitted(c.upiu, c.dw0) == (i == winner), "only the winner's window authorizes writes");
+		CHECK(ufshc_set_write_window(requests[i].lun, requests[i].first, requests[i].end) ==
+		    (i == winner ? 0 : EPERM), "repetition cannot replace the winning window");
+	}
+}
+
+static void
+protected_writes(void)
+{
+	struct hc_cmd c;
+	static const uint32_t directions[] = { UTRD_DD_NONE, UTRD_DD_OUT, UTRD_DD_IN, UTRD_DD_MASK };
+
+	CHECK(ufshc_set_write_window(4, 1000, 2000) == 0, "strict window");
+	for (unsigned op = 0; op < 256; op++) {
+		for (unsigned flags = 0; flags < 4; flags++) {
+			for (unsigned d = 0; d < 4; d++) {
+				hc_make_write(&c, 4, 3, 1000, 1);
+				c.upiu[16] = (uint8_t)op;
+				c.upiu[1] = (flags & 1 ? UPIU_FLAG_READ : 0) | (flags & 2 ? UPIU_FLAG_WRITE : 0);
+				CHECK((hc_write_refusal(c.upiu, UTRD_CT_UFS | directions[d], 4, 1000, 2000) == NULL) ==
+				    (op == 0x2a && flags == 2 && d == 1), "write list op %#x, flags %u, direction %u", op, flags, d);
+			}
+		}
+	}
+	for (unsigned flags = 0; flags < 256; flags++) {
+		hc_make_write(&c, 4, 3, 1000, 1);
+		c.upiu[17] = (uint8_t)flags;
+		CHECK(ufshc_permitted(c.upiu, c.dw0) == ((flags & ~0x18u) == 0), "only FUA/DPO allowed, CDB flags %#x", flags);
+	}
+	for (unsigned at = 0; at < 3; at++) {
+		static const unsigned bytes[] = { 22, 25, 4 };
+		hc_make_write(&c, 4, 3, 1000, 1);
+		c.upiu[bytes[at]] = 1;
+		CHECK(!ufshc_permitted(c.upiu, c.dw0), "group/control/command set byte %u refused", bytes[at]);
+	}
+	hc_make_write(&c, 4, 3, 1000, 1);
+	c.upiu[0] |= 0x40;
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "non-plain write UPIU refused");
+	hc_make_write(&c, 4, 3, 1000, 2);
+	c.upiu[14] = 0x10;
+	CHECK(!ufshc_permitted(c.upiu, c.dw0), "mismatched write length refused");
+}
+
 /*
  * What a command's answer must be to be taken (hc_complete(), the controller done with the slot: its doorbell
  * bit clear in a register file of the test's own): the controller's OCS success, a response UPIU with the slot's
@@ -307,6 +475,8 @@ main(int argc, char **argv)
 		{ "read_lengths", read_lengths }, { "units_past_the_eighth", units_past_the_eighth }, { "permitted_or_said", permitted_or_said },
 		{ "a_read_placed", a_read_placed }, { "entries_exactly", entries_exactly }, { "a_write_not_placed", a_write_not_placed },
 		{ "answers", answers },
+		{ "write_window", write_window }, { "write_isolation", write_isolation }, { "protected_writes", protected_writes },
+		{ "write_window_race", write_window_race },
 	};
 
 	if (argc < 2) {

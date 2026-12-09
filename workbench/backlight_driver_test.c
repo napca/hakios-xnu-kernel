@@ -234,6 +234,13 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 
 /* ---- the driver, and the board table it reads (arch/arm64/boot/dts/, through tools/boards.py) -------------- */
 
+/* backlight.c also contains the WLED backend.  The normal kernel build gets
+ * these declarations from sys/board/input.h under KERNEL; this standalone
+ * driver test deliberately does not define KERNEL, so provide the bus-lock
+ * seam it needs without changing the test's fake SPMI implementation. */
+void hakios_spmi_lock(void) { }
+void hakios_spmi_unlock(void) { }
+
 #include "board/board.c"
 #define HAKIOS_MMIO_TEST 1
 #include "board/backlight.c"

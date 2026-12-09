@@ -121,6 +121,16 @@ millivolts, and the RF VRM clock name. `bt=-1` inspects first; `bt=1` powers and
 unambiguous. Vendor power nodes without a UART link require manual association; clock votes and
 resource names still need checking against the clock/power drivers. See the template for every key.
 
+Passive WCN3990 SNOC data uses **`wifi-snoc { }`**, not the existing `wifi { }` radio-model 0
+(WCN6750). The SoC section describes the MMIO window, all twelve wired level-high CE interrupt
+INTIDs, SMMU stream and RF clock. The board section supplies five regulator voltage ranges,
+calibration variant and host-capability policy. **`remoteproc-memory { }`** in the board describes
+the WLAN MSA, RMTFS, ADSP, MPSS and MBA placements. Validation checks ranges and overlap; it does
+not reserve memory, establish secure ownership or authorize mapping, firmware loading, power,
+IRQ attachment or network registration. Neither a complete description nor boot arguments grant
+radio or independent audio startup readiness. Both readiness predicates remain false; see
+[the WCN3990 prerequisite notes](../../../../Documentation/wifi-wcn3990-beryllium.md).
+
 A WCN6750 wired as redwood's has a driver of its own (feature `bluetooth-wcn6750`, `drivers/board/bt_wcn6750.c`): its
 pins, clock votes and supplies are that phone's, so the board names only where its UART is, `bt-wcn6750 { }` with the
 serial engine and its QUP wrapper; the clock controller, the pins and RPMh are the SoC file's.

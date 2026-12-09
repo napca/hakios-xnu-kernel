@@ -73,6 +73,20 @@
 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
 	};
 
+	// Passive WCN3990 SNOC wiring, not wifi.radio-model = 0 (WCN6750). No feature, MMIO mapping, IRQ attach,
+	// reservation or startup is implied. Pair with board.dts's wifi-snoc policy and remoteproc-memory.
+	wifi-snoc {
+		model = "wcn3990";           // only this passive SNOC model is described by this contract
+		mmio-base = <0x18800000>;    // Wi-Fi node's reg: page-aligned base and size, no 64-bit wrap
+		mmio-size = <0x800000>;
+		ce-intids = <446 447 448 449 450 451 452 453 454 455 456 457>; // CE0..CE11: GIC INTIDs (SPI number + 32), not MSI vectors
+		irq-trigger = "level-high"; // all twelve distinct wired SPIs; not ath11k's edge/MSI path
+		smmu-base = <0x15000000>;    // apps_smmu; a nonzero page-aligned base
+		smmu-stream = <0x40 0x1>;   // stream ID and ignored-bit mask: 15 bits each, no shared set bits
+		rf-clock = "rfclka2";        // RPMh RF_CLK2 resource, separate from all five regulator names
+		clock-name = "cxo_ref_clk_pin"; // Wi-Fi node's clock-names, not proof of a working clock vote
+	};
+
 	// The camera subsystem's blocks, for the feature "camera-sm7325". From the SoC's -camera.dtsi (the
 	// vendor's; tools/boards.py new does not read these yet).
 	camera {

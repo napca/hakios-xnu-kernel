@@ -148,6 +148,7 @@ wait_result_t thread_block(thread_continue_t continuation);
 void thread_wakeup(void *event);
 kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *thread);
 void thread_deallocate(thread_t thread);
+void thread_set_thread_name(thread_t thread, const char *name);
 thread_t current_thread(void);
 kern_return_t clear_wait(thread_t thread, wait_result_t result);   /* a wait that was declared is taken back */
 /*

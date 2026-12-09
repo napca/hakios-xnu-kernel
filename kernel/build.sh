@@ -202,15 +202,18 @@ update $SL/include/kernel/os/firehose_types.defs < libdispatch/src/firehose/fire
 # (as darwin-renoir/xnu-build.sh): the kernel, not the kext SDK's symbol sets (config/), whose
 # kextsymboltool check fails on the exports a BCM2837 kernel does not have. xnu-12377's MakeInc.cmd
 # names /usr/bin/plutil, so the no-op wrapper is passed as well.
-# The Wi-Fi driver (Linux's ath11k on kernel/lx), when kernel/lx/build.sh has made it: an object linked into
-# the kernel. Without it the kernel has no radio, and wifi=1 says so.
-WIFI_OBJECT=$XNUDEPS/build/ath11k/out/ath11k.o
-[ -f "$WIFI_OBJECT" ] || WIFI_OBJECT=
-# (make does not know the kernel depends on it: an ath11k.o newer than the linked kernel would not be in it, the old
-# driver linked again from the link's leftovers. Those go, and the kernel is linked anew with it.)
+# Object presence must not choose a radio driver. Default to no Linux backend;
+# opt in explicitly, including on hosts retaining both driver build directories.
+WIFI_BACKEND=${WIFI_BACKEND:-none}
+WIFI_SELECTION=$(python3 "$K/lx/select_backend.py" "$WIFI_BACKEND" "$XNUDEPS") || die "Wi-Fi backend selection failed"
+WIFI_OBJECT=$(printf '%s' "$WIFI_SELECTION" | python3 -c 'import json,sys; print(json.load(sys.stdin)["object"])')
+log "Wi-Fi link selection: $WIFI_SELECTION"
+# make does not track HAKIOS_OBJECTS changes. Compare content identity, not mtimes;
+# switching to none must also discard links which still contain the old object.
 OBJECT=mach.$(printf '%s' "$KERNEL_CONFIG" | tr '[:upper:]' '[:lower:]').$(printf '%s' "$MACHINE_CONFIG" | tr '[:upper:]' '[:lower:]') # (mach.development.bcm2837)
 LINKED=$XNU_SRC/BUILD/obj/${KERNEL_CONFIG}_${ARCH_CONFIG}_${MACHINE_CONFIG}/$OBJECT
-if [ -n "$WIFI_OBJECT" ] && [ -e "$LINKED" ] && [ "$WIFI_OBJECT" -nt "$LINKED" ]; then
+WIFI_STAMP=$XNU_SRC/BUILD/obj/hakios-wifi-selection.json
+if [ -e "$LINKED" ] && { [ ! -f "$WIFI_STAMP" ] || [ "$(cat "$WIFI_STAMP")" != "$WIFI_SELECTION" ]; }; then
 	rm -rf "$LINKED"*
 fi
 # The date in the kernel's version string, which config/newvers.pl takes from `date`: said in English and in UTC, so that
@@ -274,6 +277,8 @@ fi
 cd "$XNU_SRC"
 [ $# -gt 0 ] || set -- -j$JOBS
 xnumake "$@" 2>&1 | tee "$XNUDEPS/build.log"
+# Publish identity only after a successful make; failed builds must retry linking.
+printf '%s\n' "$WIFI_SELECTION" > "$WIFI_STAMP"
 # XNU_WARNINGS=1: of the compiler's warnings, those in HakiOS' own files (kernel/overlay), which are to have none
 if [ "${XNU_WARNINGS:-0}" = 1 ]; then
 	ours=$(cd "$K/overlay" && find . -type f -name '*.[ch]*' | sed "s|^\./|$XNU_SRC/|")

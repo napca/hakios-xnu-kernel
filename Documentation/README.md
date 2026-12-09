@@ -22,6 +22,9 @@
 | [boot-args.md](boot-args.md) | Every boot argument the kernel reads. Generated from the sources. |
 | [backlight.md](backlight.md) | Brightness and Auto-Brightness: design, boot arguments, sysctls, testing. |
 | [bluetooth.md](bluetooth.md) | Bluetooth for Darwin: how the controller reaches bluetoothd, the levels, the board's keys, the firmware, what is answered in the kernel, what the log says. |
+| [firmware-storage-probe.md](firmware-storage-probe.md) | The isolated native UFS/FAT firmware-read diagnostic: scope, budgets, explicit logging writes and hardware safety limits. |
+| [firmware-storage-probe-beryllium.md](firmware-storage-probe-beryllium.md) | The completed POCO F1 storage-only run: seven firmware reads, automatic Android reboot, evidence and the live `/metadata` logging hazard. |
+| [wifi-wcn3990-beryllium.md](wifi-wcn3990-beryllium.md) | Offline WCN3990 comparison with dipper/mainline: presence versus startup readiness, portable resources, unresolved reservations and the next safe implementation boundary. |
 | [thermal.md](thermal.md) | The thermal limiter: what it does at which temperature, tuning, testing. |
 | [metal-glass.md](metal-glass.md) | What exists for Metal on the Adreno, and the steps to Liquid Glass on Darwin 27. |
 | [darwin26-boot.md](darwin26-boot.md) | The lab notebook: how Darwin 26 and 27 were brought to the home screen on Renoir, the build and boot commands, measurements. |

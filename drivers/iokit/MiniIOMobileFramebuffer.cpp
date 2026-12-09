@@ -35,6 +35,8 @@ extern "C" {
 #include <console/video_console.h>
 #include "../../bsd/dev/board/board.h"   /* (the board's table: flipping's pipe, control path and reservation) */
 extern struct vc_info vinfo;            /* the boot framebuffer, as the text console knows it */
+extern "C" addr64_t kvtophys(vm_offset_t addr);
+extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 }
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -592,7 +594,7 @@ public:
 	MiniIOSurface * fFrontSurface;
 	MiniIOSurface * fPendingSurface;
 	uint32_t        fPipeSaved[13];
-	bool            fPipeScaled, fScanoutOK;
+	bool            fPipeScaled, fScanoutOK, fHasIntfFlush;
 	uint32_t        fScaledW, fScaledH, fScaledStride;
 	uint32_t        fStatScanned, fStatFlushLate;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
@@ -1050,21 +1052,25 @@ IOMobileFramebuffer::flipStart(void)
 
 	fFront = 0;
 	fPending = FLIP_NONE;
+	const uint64_t fbPhys = vinfo.v_physaddr ? vinfo.v_physaddr : kvtophys((vm_offset_t) fBase);
 	if (!gFlip || board == NULL || board->display.scanout_pipe == 0 || board->display.ctl0 == 0 || board->display.flip_region == 0 ||
-	    vinfo.v_physaddr == 0) {
+	    fbPhys == 0) {
+		printf("MiniIOMobileFramebuffer: flipping: off (gFlip=%u board=%p pipe=%#x ctl=%#x region=%#x fbPhys=%#llx)\n",
+		    gFlip, board, board ? board->display.scanout_pipe : 0, board ? board->display.ctl0 : 0,
+		    board ? board->display.flip_region : 0, (unsigned long long) fbPhys);
 		return;
 	}
 	/* the display block's registers have a clock only once it is turned on (the firmware takes it away: a read of the
 	 * pipe without it was an SError, 205615-run.log): the panel scan's own start turns it on, as display_probe does */
 	if (!hakios_display_scan_start()) {
-		IOLog("MiniIOMobileFramebuffer: flipping: the display block's registers have no clock: off\n");
+		printf("MiniIOMobileFramebuffer: flipping: the display block's registers have no clock: off\n");
 		return;
 	}
 	frame = ((size_t) fPanelHeight * fRowBytes + 0xfffff) & ~(size_t) 0xfffff;
 	count = (unsigned) (board->display.flip_region / frame);
 	count = count > FLIP_BUFFERS ? FLIP_BUFFERS : count;
 	if (count < 2) {
-		IOLog("MiniIOMobileFramebuffer: flipping: the reservation of %#x bytes holds %u frames of %zu: off\n", board->display.flip_region,
+		printf("MiniIOMobileFramebuffer: flipping: the reservation of %#x bytes holds %u frames of %zu: off\n", board->display.flip_region,
 		    count, frame);
 		return;
 	}
@@ -1073,10 +1079,16 @@ IOMobileFramebuffer::flipStart(void)
 	fPipePhys = board->display.scanout_pipe;
 	fCtlPhys = board->display.ctl0;
 	fIntfPhys = board->display.intf;
-	/* (the interface's number in CTL_INTF_FLUSH: DPU 7's interfaces 0x1000 apart from 0x34000 in the display block) */
-	fIntfIndex = (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
+	/* DPU 5+/7 have CTL_INTF_FLUSH (0x110) and interfaces 0x1000 apart from 0x34000; DPU 4 (SDM845) has CTL0 at 0x2000
+	 * (size 0xe4, no CTL_INTF_FLUSH) and interfaces 0x800 apart from 0x6b000 flushed directly via CTL_FLUSH bits 31..28. */
+	fHasIntfFlush = (board->display.ctl0 & 0xfffff) >= 0x10000;
+	if (fHasIntfFlush) {
+		fIntfIndex = (board->display.intf & 0xfffff) >= 0x34000 ? ((board->display.intf & 0xfffff) - 0x34000) >> 12 : 1;
+	} else {
+		fIntfIndex = (board->display.intf & 0xfffff) >= 0x6b000 ? ((board->display.intf & 0xfffff) - 0x6b000) >> 11 : 1;
+	}
 	if (fPipeRegs == NULL || fCtlRegs == NULL) {
-		IOLog("MiniIOMobileFramebuffer: flipping: the pipe's or the control path's registers not mapped: off\n");
+		printf("MiniIOMobileFramebuffer: flipping: the pipe's or the control path's registers not mapped: off\n");
 		return;
 	}
 	{
@@ -1084,14 +1096,14 @@ IOMobileFramebuffer::flipStart(void)
 		const uint32_t fetched = fPipeRegs[SSPP_SRC0_ADDR / 4];
 		hakios_mmio_watch(NULL, 0);
 
-		if (fetched != (uint32_t) vinfo.v_physaddr) {
-			IOLog("MiniIOMobileFramebuffer: flipping: the pipe at %#x fetches %#x, not the framebuffer at %#llx: off\n",
-			    board->display.scanout_pipe, fetched, (unsigned long long) vinfo.v_physaddr);
+		if (fetched != (uint32_t) fbPhys) {
+			printf("MiniIOMobileFramebuffer: flipping: the pipe at %#x fetches %#x, not the framebuffer at %#llx: off\n",
+			    board->display.scanout_pipe, fetched, (unsigned long long) fbPhys);
 			return;
 		}
 	}
 	fIntfRegs = board->display.intf != 0 ? (volatile uint32_t *) mapPhysical(board->display.intf, 0x1000, kIOMapInhibitCache) : NULL;
-	fFlipPhys[0] = vinfo.v_physaddr;
+	fFlipPhys[0] = fbPhys;
 	fFlipVirt[0] = fBase;
 	/*
 	 * The window server's frames first (scanout): the kernel's memory below 4 GB in one piece is some 25 MB by now, at the top
@@ -1112,8 +1124,18 @@ IOMobileFramebuffer::flipStart(void)
 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, frame, 0x00000000fffff000ULL);
 		fFlipPhys[i] = fFlipMemory[i] != NULL ? fFlipMemory[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
 		fFlipVirt[i] = fFlipMemory[i] != NULL ? (uint8_t *) fFlipMemory[i]->getBytesNoCopy() : NULL;
+		if ((fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL) &&
+		    (uint64_t) i * frame + frame <= board->display.flip_region) {
+			OSSafeReleaseNULL(fFlipMemory[i]);
+			const uint64_t splashPhys = fbPhys + (uint64_t) i * frame;
+			const vm_offset_t splashVirt = ml_io_map_wcomb((vm_offset_t) splashPhys, frame);
+			if (splashVirt != 0 && splashPhys + frame <= 0x100000000ULL) {
+				fFlipPhys[i] = splashPhys;
+				fFlipVirt[i] = (uint8_t *) splashVirt;
+			}
+		}
 		if (fFlipVirt[i] == NULL || fFlipPhys[i] == 0 || fFlipPhys[i] + frame > 0x100000000ULL) {
-			IOLog("MiniIOMobileFramebuffer: flipping: no %zu KB in one piece below 4 GB for buffer %u (%#llx)%s\n", frame >> 10, i,
+			printf("MiniIOMobileFramebuffer: flipping: no %zu KB in one piece below 4 GB for buffer %u (%#llx)%s\n", frame >> 10, i,
 			    (unsigned long long) fFlipPhys[i], scanSlots != 0 ? ": the window server's frames shown as they are, and the firmware's "
 			    "buffer" : ": off");
 			OSSafeReleaseNULL(fFlipMemory[i]);
@@ -1156,7 +1178,7 @@ IOMobileFramebuffer::flipStart(void)
 		    "%#x, scaler %#x\n", fPipeSaved[0], fPipeSaved[1], fPipeSaved[2], fPipeSaved[3], fPipeSaved[4], fPipeSaved[5], fPipeSaved[12]);
 	}
 	fScanoutOK = scanSlots != 0;
-	IOLog("MiniIOMobileFramebuffer: flipping: %u frames of %zu KB at %#llx %#llx %#llx, shown through the pipe at %#x (its flush bit "
+	printf("MiniIOMobileFramebuffer: flipping: %u frames of %zu KB at %#llx %#llx %#llx, shown through the pipe at %#x (its flush bit "
 	    "%u in the control path at %#x)\n", count, frame >> 10, (unsigned long long) fFlipPhys[0], (unsigned long long) fFlipPhys[1],
 	    (unsigned long long) (count > 2 ? fFlipPhys[2] : 0), board->display.scanout_pipe, fFlipBit, board->display.ctl0);
 	if (fIntfRegs != NULL) {
@@ -1282,8 +1304,12 @@ IOMobileFramebuffer::flipSettle(void)
 			    "again\n", fFlipChecks, fFrontSurface != NULL ? "the window server's surface" : "a buffer of this driver's");
 			pipeUnscaled();
 			fPipeRegs[SSPP_SRC0_ADDR / 4] = (uint32_t) fFlipPhys[0];
-			fCtlRegs[CTL_INTF_FLUSH / 4] = 1u << fIntfIndex;
-			fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | CTL_FLUSH_INTF;
+			if (fHasIntfFlush) {
+				fCtlRegs[CTL_INTF_FLUSH / 4] = 1u << fIntfIndex;
+				fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | CTL_FLUSH_INTF;
+			} else {
+				fCtlRegs[CTL_FLUSH / 4] = (1u << fFlipBit) | (1u << (31 - fIntfIndex));
+			}
 			fBase = fFlipVirt[0];
 			fFlipCount = 0;
 			loader_screen_shown(0);
@@ -1311,15 +1337,20 @@ IOMobileFramebuffer::flipBack(void)
  * its frame start: dpu_encoder_phys_vid flushes its interface with every frame, CTL_INTF_FLUSH first, then CTL_FLUSH) */
 static inline void
 flushAddress(volatile uint32_t * pipe, volatile uint32_t * ctl, uint32_t pipePhys, uint32_t ctlPhys, uint64_t address, uint32_t bit,
-    uint32_t intf)
+    uint32_t intf, bool hasIntfFlush)
 {
 	__builtin_arm_dsb(0xf); /* (the frame in memory before the pipe is told to fetch it) */
 	hakios_mmio_watch("the scanout pipe's SRC0_ADDR", pipePhys + SSPP_SRC0_ADDR);
 	pipe[SSPP_SRC0_ADDR / 4] = (uint32_t) address;
-	hakios_mmio_watch("ctl0 CTL_INTF_FLUSH", ctlPhys + CTL_INTF_FLUSH);
-	ctl[CTL_INTF_FLUSH / 4] = 1u << intf;
-	hakios_mmio_watch("ctl0 CTL_FLUSH", ctlPhys + CTL_FLUSH);
-	ctl[CTL_FLUSH / 4] = (1u << bit) | CTL_FLUSH_INTF;
+	if (hasIntfFlush) {
+		hakios_mmio_watch("ctl0 CTL_INTF_FLUSH", ctlPhys + CTL_INTF_FLUSH);
+		ctl[CTL_INTF_FLUSH / 4] = 1u << intf;
+		hakios_mmio_watch("ctl0 CTL_FLUSH", ctlPhys + CTL_FLUSH);
+		ctl[CTL_FLUSH / 4] = (1u << bit) | CTL_FLUSH_INTF;
+	} else {
+		hakios_mmio_watch("ctl0 CTL_FLUSH", ctlPhys + CTL_FLUSH);
+		ctl[CTL_FLUSH / 4] = (1u << bit) | (1u << (31 - intf));
+	}
 	__builtin_arm_dsb(0xf);
 	hakios_mmio_watch(NULL, 0);
 }
@@ -1329,7 +1360,7 @@ void
 IOMobileFramebuffer::flipShow(unsigned buffer)
 {
 	pipeUnscaled();
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex);
+	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, fFlipPhys[buffer], fFlipBit, fIntfIndex, fHasIntfFlush);
 	fPending = buffer;
 	fPendingSurface = NULL;
 	fStatFlips++;
@@ -1348,7 +1379,7 @@ IOMobileFramebuffer::flipShowSurface(MiniIOSurface * s, uint64_t address)
 	}
 	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
 	pipeScaled(held);
-	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex);
+	flushAddress(fPipeRegs, fCtlRegs, fPipePhys, fCtlPhys, address, fFlipBit, fIntfIndex, fHasIntfFlush);
 	fPending = FLIP_NONE;
 	fPendingSurface = held;
 	fStatFlips++;

@@ -211,7 +211,7 @@ config TOUCH_NVT
 	  (board/novatek_ts.c, the board's "touch-novatek" and touch-i2c { }).
 
 config ADRENO_A6XX
-	bool "Adreno 6xx GPU (A660 family): started, and Metal's device for Darwin"
+	bool "Adreno 6xx GPU (A630 and A660 families): started, and Metal's device for Darwin"
 	default y
 	select QCOM_GCC
 	select QCOM_RPMH
@@ -219,7 +219,9 @@ config ADRENO_A6XX
 	select QCOM_SCM
 	help
 	  The GPU's clocks, GMU, zap shader and rings, and the service Darwin's Metal stand-in draws through
-	  (board/adreno.c, the board's "gpu-a660", gpu=1).
+	  (board/adreno.c, the board's "gpu-a660", gpu=1). An Adreno 630 (the SDM845's) is started through the
+	  paths its own GMU needs; where its GPU clock controller and the registers around it are, the board
+	  file says (gpu { } a630-*).
 
 config WIFI_WCN6750
 	bool "WCN6750 Wi-Fi on the SoC's Wi-Fi DSP"

@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import contextlib
+import copy
 import shutil
 import sys
 import tempfile
@@ -316,6 +317,178 @@ class Sandbox(unittest.TestCase):
                  '\tscmi-perf {\n\t\tshmem = <0x81f08100>;\n\t\tmailbox = <0x19980000>;\n\t\tdoorbell = <0x104>;\n\t};\n')
         self.board('"cpufreq-epss"', '"cpufreq-scmi"')
         self.board('\t\tfloor-mhz = <1000 1100 1100>;\n', '')
+
+
+class PassivePeripherals(Sandbox):
+    """Descriptions validate data; not one of these packages may enable a radio or audio."""
+
+    wire = dict(model='wcn3990', mmio_base=0x18800000, mmio_size=0x800000,
+                ce_intids=list(range(446, 458)), irq_trigger='level-high',
+                smmu_base=0x15000000, smmu_stream=[0x40, 1],
+                rf_clock='rfclka2', clock_name='cxo_ref_clk_pin')
+    radio = dict(supplies=['ldoa5', 'ldoa7', 'ldoa17', 'ldoa25', 'ldoa23'],
+                 supply_min_uv=[800000, 1800000, 1304000, 3300000, 3300000],
+                 supply_max_uv=[800000, 1800000, 1304000, 3312000, 3312000],
+                 calibration_variant='xiaomi_beryllium', host_cap_policy='skip')
+    memory = dict(wlan_msa=0x8e300000, wlan_msa_size=0x100000,
+                  rmtfs=0xf6301000, rmtfs_size=0x200000,
+                  adsp=0x8c500000, adsp_size=0x1e00000,
+                  mpss=0x8e400000, mpss_size=0x7800000,
+                  mba=0x96900000, mba_size=0x200000)
+
+    def package(self, wire=None, radio=None, memory=None):
+        soc = SOC + '/ {\n' + boards.show_text({'wifi_snoc': self.wire if wire is None else wire}) + '};\n'
+        data = dict(wifi_snoc=self.radio if radio is None else radio,
+                    remoteproc_memory=self.memory if memory is None else memory)
+        board = BOARD + '/ {\n' + boards.show_text(data) + '};\n'
+        (self.dir / 'devices/phone/soc.dtsi').write_text(soc)
+        (self.dir / 'devices/phone/board.dts').write_text(board)
+
+    def test_complete_and_absent_descriptors(self):
+        self.assertEqual(self.problems(), '')
+        self.assertNotIn('.wifi_snoc =', boards.table_text(*boards.load()))
+        self.package()
+        self.assertEqual(self.problems(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.present = 1, .model = HAKIOS_SNOC_WCN3990', table)
+        self.assertIn('.ce_intids = { ' + ', '.join(map(str, range(446, 458))) + ' },', table)
+        self.assertIn('.min_uv = 1304000, .max_uv = 1304000', table)  # never round to mV
+        self.assertIn('.host_cap_policy = HAKIOS_HOST_CAP_SKIP', table)
+        self.assertIn('.wlan_msa = { .base = 0x8e300000ULL, .size = 0x100000ULL }', table)
+        self.assertIn('.rmtfs = { .base = 0xf6301000ULL, .size = 0x200000ULL }', table)
+        self.assertIn('.features = HAKIOS_HAS_CPUFREQ_EPSS,', table)
+        self.assertNotIn('HAKIOS_HAS_WIFI', table)
+        self.assertNotIn('.wifi =', table)
+
+    def test_all_required_values_and_nested_scalar_rejection(self):
+        for section, values in (('wire', self.wire), ('radio', self.radio), ('memory', self.memory)):
+            for key in values:
+                for action in ('missing', 'nested'):
+                    with self.subTest(section=section, key=key, action=action):
+                        changed = copy.deepcopy(values)
+                        if action == 'missing':
+                            del changed[key]
+                        else:
+                            changed[key] = {'unexpected': 1}
+                        self.package(**{section: changed})
+                        said = self.problems()
+                        self.assertIn(key.replace('_', '-'), said)
+        # check_file is also a public checker for already-parsed data: no nested root bypass.
+        problems = boards.Problems()
+        boards.check_file(self.dir / 'soc.dtsi', dict(name={}, description='test'), boards.SOC_SCHEMA, problems)
+        self.assertIn('str expected', '\n'.join(problems))
+
+    def test_scalar_types_unknown_nodes_and_policy_are_strict(self):
+        cases = [('wire', 'mmio_base', 'address'), ('wire', 'ce_intids', [False] * 12),
+                 ('wire', 'smmu_stream', 'stream'), ('wire', 'model', 'wcn6750'),
+                 ('wire', 'irq_trigger', 'edge-rising'), ('wire', 'rf_clock', 'bad/name'),
+                 ('wire', 'clock_name', ''), ('radio', 'supplies', [1, 2, 3, 4, 5]),
+                 ('radio', 'supply_min_uv', '800000'), ('radio', 'calibration_variant', '../cal'),
+                 ('radio', 'host_cap_policy', 'guess'), ('memory', 'wlan_msa', -1),
+                 ('memory', 'rmtfs_size', 1 << 64)]
+        for section, key, value in cases:
+            with self.subTest(section=section, key=key, value=value):
+                values = copy.deepcopy(getattr(self, section))
+                values[key] = value
+                self.package(**{section: values})
+                self.assertTrue(self.problems())
+        for section in ('wire', 'radio', 'memory'):
+            values = copy.deepcopy(getattr(self, section))
+            values['unknown_node'] = {'enabled': True}
+            self.package(**{section: values})
+            self.assertIn('unknown', self.problems())
+
+    def test_mmio_and_all_remoteproc_ranges(self):
+        for key, value in (('mmio_base', 0), ('mmio_size', 0), ('mmio_base', 0x18800001),
+                           ('mmio_size', 1), ('mmio_base', 0xfffffffffffff000),
+                           ('smmu_base', 0xfffffffffffff000), ('smmu_base', 0x18801000)):
+            self.package(wire=dict(self.wire, **{key: value}))
+            self.assertIn('page ranges', self.problems())
+        for name in boards.RPROC_RANGES:
+            for key, value in ((name, 0), (name, 1), (name, 0xfffffffffffff000),
+                               (name + '_size', 0), (name + '_size', 1)):
+                with self.subTest(key=key, value=value):
+                    self.package(memory=dict(self.memory, **{key: value}))
+                    self.assertIn('page range', self.problems())
+            for base in (0x18800000, 0x15000000):
+                self.package(memory=dict(self.memory, **{name: base}))
+                self.assertIn('overlaps Wi-Fi MMIO/SMMU', self.problems())
+            for other in boards.RPROC_RANGES:
+                if other != name:
+                    self.package(memory=dict(self.memory, **{name: self.memory[other]}))
+                    self.assertIn('overlaps', self.problems())
+
+    def test_all_twelve_wired_irqs_and_sid_mask(self):
+        for i in range(12):
+            for value in (0, 31, 1020, self.wire['ce_intids'][(i + 1) % 12]):
+                irqs = self.wire['ce_intids'].copy()
+                irqs[i] = value
+                self.package(wire=dict(self.wire, ce_intids=irqs))
+                self.assertIn('all 12 distinct wired', self.problems())
+        for irqs in (list(range(11)), list(range(32, 45))):
+            self.package(wire=dict(self.wire, ce_intids=irqs))
+            self.assertIn('all 12 distinct wired', self.problems())
+        for stream in ([], [0x40], [0x40, 1, 0], [0, 1], [0x8000, 1], [0x40, 0x8000], [0x40, 0x40]):
+            self.package(wire=dict(self.wire, smmu_stream=stream))
+            self.assertIn('15-bit SID', self.problems())
+
+    def test_five_supplies_and_rf_clock_separation(self):
+        for i in range(5):
+            for value in ('', 'too_long_name', 'bad/name', 'rfclka2', self.radio['supplies'][(i + 1) % 5]):
+                names = self.radio['supplies'].copy()
+                names[i] = value
+                self.package(radio=dict(self.radio, supplies=names))
+                self.assertTrue(self.problems(), (i, value))
+            for key, value in (('supply_min_uv', 0), ('supply_min_uv', 5000001), ('supply_max_uv', 5000001)):
+                volts = self.radio[key].copy()
+                volts[i] = value
+                self.package(radio=dict(self.radio, **{key: volts}))
+                self.assertIn('five microvolt ranges', self.problems())
+        for key in ('supplies', 'supply_min_uv', 'supply_max_uv'):
+            self.package(radio=dict(self.radio, **{key: self.radio[key][:-1]}))
+            self.assertIn('five', self.problems())
+
+    def test_cross_section_requirements_and_backend_ambiguity(self):
+        self.package()
+        self.soc(boards.show_text({'wifi_snoc': self.wire}), '')
+        self.assertIn('needs wifi-snoc { } in soc.dtsi', self.problems())
+        self.package()
+        self.board(boards.show_text({'remoteproc_memory': self.memory}), '')
+        self.assertIn('needs remoteproc-memory { } placements', self.problems())
+        self.package()
+        self.board('features = "cpufreq-epss";', 'features = "cpufreq-epss", "wifi-wcn6750";')
+        self.assertIn('cannot also select', self.problems())
+        self.package()
+        self.board('backlight {', 'wifi { radio-model = <0>; };\n\tbacklight {')
+        self.assertIn('cannot also select', self.problems())
+
+    def test_generated_c_is_passive_and_matches_helpers(self):
+        if not shutil.which(os.environ.get('CC', 'cc')):
+            self.skipTest('no C compiler')
+        self.package()
+        table = self.dir / 'board_table.h'
+        table.write_text(boards.table_text(*boards.load()))
+        source = self.dir / 'generated.c'
+        source.write_text('''#include <assert.h>
+#include "board/peripheral.h"
+#include "board_table.h"
+int main(void) {
+    const struct hakios_board *b = &hakios_boards[0];
+    assert(hakios_wifi_snoc_described(b));
+    assert(!hakios_wcn3990_startup_ready(b));
+    assert(!hakios_mi8_audio_startup_ready(b));
+    assert(b->features == HAKIOS_HAS_CPUFREQ_EPSS);
+    for (unsigned i = 0; i < 12; i++) assert(b->wifi_snoc.ce_intids[i] == 446 + i);
+    assert(b->wifi_snoc.supplies[2].min_uv == 1304000);
+    assert(hakios_wifi_snoc_mmio_contains(b, 0x7ffffc, 4));
+    assert(!hakios_wifi_snoc_mmio_contains(b, 0x7ffffc, 5));
+    return 0;
+}
+''')
+        binary = self.dir / 'generated'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-I' + str(ROOT / 'drivers'), str(source), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
 
 
 class Check(Sandbox):

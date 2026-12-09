@@ -8,6 +8,7 @@
  */
 #include "fakekernel.h"
 #include "board/mdt.h"
+#include "board/mi8_firmware_layout.h"
 
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
@@ -187,12 +188,152 @@ apart(void)
 	CHECK(!mdt_apart(0x1000, 0xffffffffu, 0x2000, 0x10), "a size that would wrap a 32-bit sum below the other");
 }
 
+static uint64_t
+packed(void)
+{
+	uint64_t bytes = header(4, 200);
+
+	segment(0, 0, 7u << 24, 0, TABLE_END(4), 0);
+	hashes_at(1, 0x1000, 200); /* unsplit offset, as in real SDM845 adsp.mdt */
+	segment(2, MDT_LOAD, 0, 0x8c500000u, 0x1001, 0x1ff9);
+	segment(3, MDT_LOAD, 0, 0x8c502000u, 0x1000, 0x1000);
+	return bytes;
+}
+
+static void
+split_metadata(void)
+{
+	uint32_t hashes = 7;
+	uint64_t bytes = packed();
+
+	CHECK(mdt_split_metadata(file, 4, bytes, &hashes) && hashes == 200, "packed metadata, ignoring the unsplit hash offset");
+	CHECK(!mdt_header_whole(file, 4, bytes, &hashes), "the existing strict-offset consumer is not loosened");
+	CHECK(!mdt_split_metadata(file, 4, bytes + 1, &hashes) && hashes == 0, "trailing data rejected, output reset");
+	CHECK(!mdt_split_metadata(file, 4, bytes - 1, &hashes), "truncated hashes rejected");
+	hashes_at(1, 0x1000, UINT32_MAX);
+	CHECK(!mdt_split_metadata(file, 4, bytes, &hashes), "huge hashes, no wrapped sum");
+	hashes_at(1, 0x1000, 200);
+	hashes_at(3, 0x2000, 200);
+	CHECK(!mdt_split_metadata(file, 4, bytes, &hashes), "duplicate hashes rejected");
+	packed(); hashes_at(1, 0x1000, 0);
+	CHECK(!mdt_split_metadata(file, 4, bytes, &hashes), "empty hashes rejected");
+	packed(); segment(0, MDT_LOAD, 0, 0, TABLE_END(4), 0);
+	CHECK(!mdt_split_metadata(file, 4, bytes, &hashes), "first phdr may not be PT_LOAD");
+	packed(); segment(0, 0, HASHES, 0, TABLE_END(4), 0);
+	CHECK(!mdt_split_metadata(file, 4, bytes, &hashes), "first phdr may not be hash metadata");
+	packed(); segment(0, 0, 0, 0, TABLE_END(4) - 1, 0);
+	CHECK(!mdt_split_metadata(file, 4, bytes, &hashes), "first phdr must describe exactly the checked header/table");
+	packed(); file[52 + 4] = 1;
+	CHECK(!mdt_split_metadata(file, 4, bytes, &hashes), "nonzero first offset rejected");
+	CHECK(!mdt_split_metadata(NULL, 4, bytes, &hashes) && hashes == 0, "null header is safe");
+	packed();
+	CHECK(!mdt_split_metadata(file, 0, bytes, &hashes) && !mdt_split_metadata(file, 3, bytes, &hashes), "count must match checked table");
+	CHECK(!mdt_split_metadata(file, 65535, 4, &hashes), "claimed huge count with short file rejected before table access");
+}
+
+static void
+layout_fixed(void)
+{
+	struct mi8_fw_layout layout;
+	uint64_t bytes = packed();
+
+	CHECK(mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "valid ADSP layout");
+	CHECK(layout.count == 4 && layout.segments == 2 && layout.hashes == 200 && layout.size == 0x3000 &&
+	    layout.boot_addr == 0x8c500000u && !layout.relocate, "size, count, and boot address");
+	CHECK(layout.segment[0].at == 0 && layout.segment[0].index == 2 && layout.segment[0].memory_size == 0x2000 &&
+	    layout.segment[0].file_size == 0x1001 && layout.segment[1].at == 0x2000, "rounded nonoverlapping writes");
+	segment(2, MDT_LOAD, 0, 0x8c501000u, 0x1000, 0x1000);
+	CHECK(mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, true, 1, &layout) &&
+	    layout.boot_addr == 0x8c501000u && layout.segment[0].at == 0x1000, "fixed MSS image may start above the reservation base");
+	CHECK(!mi8_fw_layout_read(file, bytes, bytes - 1, 0x8c500000u, 0x4000, false, 8, &layout), "size cap honored before use");
+	CHECK(!mi8_fw_layout_read(NULL, 0, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "missing file is safe");
+	packed(); segment(2, 0, 0, 0, 0, 0); segment(3, MDT_LOAD, 0, 0, 0, 0);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "no nonempty loadable segments");
+}
+
+static void
+layout_bounds(void)
+{
+	struct mi8_fw_layout layout;
+	uint64_t bytes = packed();
+
+	segment(2, MDT_LOAD, 0, 0x8c4ffff8u, 1, 8);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "segment starts below base");
+	packed(); segment(3, MDT_LOAD, 0, 0x8c503ff8u, 8, 9);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "segment extends beyond region");
+	segment(3, MDT_LOAD, 0, 0x8c503ff8u, 8, 8);
+	CHECK(mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout) && layout.size == 0x4000, "exact final word is allowed");
+	packed(); segment(2, MDT_LOAD, 0, 0x8c500000u, 0x2001, 0x2000);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "file larger than destination");
+	packed(); segment(3, MDT_LOAD, 0, 0x8c502000u, 1, UINT32_MAX);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "no memory/rounding wraparound");
+	packed();
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x2fff, false, 8, &layout), "page-rounded setup must fit too");
+	segment(3, MDT_LOAD, 0, 0x8c502000u, 1, 1);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x2001, false, 8, &layout), "word rounding may not escape reservation");
+}
+
+static void
+layout_overlaps(void)
+{
+	struct mi8_fw_layout layout;
+	uint64_t bytes = packed();
+
+	segment(3, MDT_LOAD, 0, 0x8c501ff8u, 1, 8);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "rounded writes overlap even if original ranges do not");
+	segment(3, MDT_LOAD, 0, 0x8c500000u, 1, 8);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "duplicate destinations rejected");
+	segment(3, MDT_LOAD, 0, 0x8c500800u, 1, 8);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "nested segment rejected");
+	packed(); segment(3, MDT_LOAD, 0, 0x8c502001u, 1, 1);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "misaligned word writer destination");
+	packed();
+	CHECK(mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 1, &layout), "byte writer keeps original segment sizes");
+	CHECK(layout.segment[0].memory_size == 0x1ff9, "MSS authentication length not rounded to ADSP word size");
+}
+
+static void
+layout_relocate(void)
+{
+	struct mi8_fw_layout layout;
+	uint64_t bytes = packed();
+
+	segment(2, MDT_LOAD, MI8_FW_RELOCATABLE, 0x1000, 0x1000, 0x2000);
+	segment(3, MDT_LOAD, 0, 0x3000, 1, 8);
+	CHECK(mi8_fw_layout_read(file, bytes, LARGEST, 0x8e400000u, 0x07800000u, true, 1, &layout), "valid MSS relocation");
+	CHECK(layout.relocate && layout.boot_addr == 0x8e400000u && layout.segment[0].at == 0 && layout.segment[1].at == 0x2000,
+	    "all segments use same relocation origin");
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8e400000u, 0x07800000u, false, 8, &layout), "ADSP does not use MSS relocation");
+	segment(3, MDT_LOAD, 0, 0x8001000u, 1, 8);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8e400000u, 0x07800000u, true, 1, &layout), "relocated span too large");
+	segment(2, MDT_LOAD, MI8_FW_RELOCATABLE, 0xfffff000u, 1, 0x2000);
+	segment(3, 0, 0, 0, 0, 0);
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8e400000u, 0x07800000u, true, 1, &layout), "unsplit ELF address span may not wrap");
+}
+
+static void
+layout_resources(void)
+{
+	struct mi8_fw_layout layout;
+	uint64_t bytes = packed();
+
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0, false, 8, &layout), "empty reservation");
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0xfffff000u, 0x4000, false, 8, &layout), "reservation beyond 32 bits");
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 0, &layout), "zero write granularity");
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 3, &layout), "non-power-of-two granularity");
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8192, &layout), "excessive granularity");
+	CHECK(!mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500001u, 0x4000, false, 8, &layout), "unaligned reservation base");
+	CHECK(mi8_fw_layout_read(file, bytes, LARGEST, 0x8c500000u, 0x4000, false, 8, &layout), "no stale state from failure");
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "headers", headers }, { "segments", segments }, { "within", within }, { "whole", whole }, { "boundaries", boundaries },
-		{ "apart", apart },
+		{ "apart", apart }, { "split_metadata", split_metadata }, { "layout_fixed", layout_fixed },
+		{ "layout_bounds", layout_bounds }, { "layout_overlaps", layout_overlaps },
+		{ "layout_relocate", layout_relocate }, { "layout_resources", layout_resources },
 	};
 
 	if (argc < 2) {

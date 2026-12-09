@@ -1332,6 +1332,17 @@ lx_memory_say(void)
 	    allocations, allocated >> 10, POOL_SIZE >> 20, pool.rings_used >> 10, POOL_SLOTS - pool.free_count, POOL_SLOTS);
 }
 
+uint32_t
+lx_pool_free_slots(void)
+{
+	uint32_t count;
+
+	lx_os_lock();
+	count = pool.free_count;
+	lx_os_unlock();
+	return (count);
+}
+
 int
 lx_base_init(void)
 {

@@ -25,6 +25,7 @@ STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) START
 STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
 STARTS(hakios_virtio_sound_init) STARTS(hakios_speaker_init) STARTS(hakios_haptic_init) STARTS(hakios_imu_init) STARTS(hakios_torch_init)
 STARTS(hakios_camera_init) STARTS(hakios_virtio_blk_init) STARTS(hakios_sparse_init) STARTS(hakios_apfs_check_init)
+STARTS(mi8_audio_sink_init) STARTS(mi8_rproc_init) STARTS(hakios_firmware_probe)
 
 #pragma GCC diagnostic ignored "-Wformat"
 #define KERNEL 1
@@ -79,6 +80,9 @@ all_once(const char *touch)
 	CHECK(times("hakios_goodix_init ") == (strcmp(touch, "hakios_goodix_init ") == 0), "the Goodix driver: %s", started);
 	CHECK(times("hakios_ft5x06_init ") == (strcmp(touch, "hakios_ft5x06_init ") == 0), "the FT5x06 family's driver: %s", started);
 	CHECK(times("hakios_novatek_init ") == (strcmp(touch, "hakios_novatek_init ") == 0), "the Novatek driver: %s", started);
+	CHECK(times("mi8_audio_sink_init ") == 0 && times("mi8_rproc_init ") == 0,
+	    "independent positive radio/audio readiness denies imported startup on every board: %s", started);
+	CHECK(times("hakios_firmware_probe ") == 0, "normal startup never probes: %s", started);
 	/* what the order is for */
 	before("hakios_input_init ", "hakios_virtio_input_init ");    /* the queue before whoever feeds it */
 	before("hakios_input_init ", "hakios_buttons_init ");
@@ -183,6 +187,35 @@ unknown_board(void)
 	all_once("");
 }
 
+static void
+firmware_isolation(void)
+{
+	board = "phone-video";
+	boot_args = "firmware_probe=1 mi8rp_step=8 mi8rp_mss=6 mi8rp_wlan=9 mi8rp_wlfw=4 mi8rp_lx=1 wifi=1 wifi_lx=2 "
+	    "adsp=1 modem=1 audio=5 bt=7 adreno=9 cpufreq=1 ddr=1 cam=1 touchscreen=1 speaker_probe=1";
+	hakios_drivers_init();
+	CHECK(strcmp(started, "hakios_board_init hakios_ufs_init hakios_firmware_probe ") == 0,
+	    "only the storage allowlist is entered despite conflicting args: %s", started);
+}
+
+static void
+firmware_bad_mode(void)
+{
+	board = "phone-video";
+	boot_args = "firmware_probe=-1 mi8rp_mss=6 audio=5 adreno=9 bt=7";
+	hakios_drivers_init();
+	CHECK(strcmp(started, "hakios_board_init ") == 0, "bad nonzero mode isolates but does not probe: %s", started);
+}
+
+static void
+firmware_zero_mode(void)
+{
+	board = "phone-video";
+	boot_args = "firmware_probe=0";
+	hakios_drivers_init();
+	all_once("hakios_goodix_init ");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -192,6 +225,8 @@ main(int argc, char **argv)
 		{ "board_without_touch", board_without_touch }, { "board_without_touch_looked_at", board_without_touch_looked_at }, { "board_without_touch_not_asked", board_without_touch_not_asked },
 		{ "board_without_touch_turned_off", board_without_touch_turned_off },
 		{ "unknown_board", unknown_board },
+		{ "firmware_isolation", firmware_isolation }, { "firmware_bad_mode", firmware_bad_mode },
+		{ "firmware_zero_mode", firmware_zero_mode },
 	};
 
 	if (argc < 2) {

@@ -8,11 +8,13 @@
 #include <unistd.h>
 
 #include "fakekernel.h"
+#include "sys/msgbuf.h"
 
 /* ---- the fake kernel ---------------------------------------------------------------------------- */
 
 const char *boot_args = "";
 const char *board = "";
+struct msgbuf *msgbufp;
 static pthread_mutex_t big = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t woken;
 static uint64_t wake_generation;

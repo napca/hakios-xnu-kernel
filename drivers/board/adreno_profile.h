@@ -19,6 +19,17 @@ struct adreno_board_profile {
 	uint32_t speed_fuse, gaming_fuse, highest_bank_bit;
 	uint32_t gcc_debug_gpucc;
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
+	/* an A630's registers that differ from the A660 family's places (board/adreno.c, struct adreno_a630_registers) */
+	struct {
+		uint32_t gcc_pll_vote, gcc_pll_vote_bit, gcc_ddrss_gpu_axi_cbcr;
+		uint32_t gcc_debug_mux, gcc_debug_div, gcc_debug_cbcr;
+		uint32_t gpucc_pll0_mode, gpucc_pll1_mode, gpucc_cxo_aon_cbcr, gpucc_gx_sw_reset, gpucc_gx_gdscr;
+		uint32_t gpucc_gx_gmu_cbcr, gpucc_cx_gdscr, gpucc_ahb_cbcr, gpucc_cx_gmu_cbcr, gpucc_cxo_cbcr;
+		uint32_t gpucc_gmu_rcgr, gpucc_cb_cbcr, gpucc_hub_aon_cbcr, gpucc_hub_rcgr, gpucc_hub_cx_int_cbcr;
+		uint32_t gpucc_cx_hw_ctrl, gpucc_gx_domain_misc, gpucc_smmu_vote_cbcr;
+		uint32_t gpucc_debug_mux, gpucc_debug_div, gpucc_debug_cbcr;
+		uint32_t smmu_size;
+	} a630;
 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
 	struct adreno_speed speeds[6];
 };
@@ -60,6 +71,34 @@ adreno_profile_for_board(void)
 	p->highest_bank_bit = board->gpu.highest_bank_bit;
 	p->gcc_debug_gpucc = board->gpu.gcc_debug_gpucc;
 	p->zap_must_authenticate = board->gpu.zap_must_authenticate != 0;
+	p->a630.gcc_pll_vote = board->gpu.a630_pll_vote;
+	p->a630.gcc_pll_vote_bit = board->gpu.a630_pll_vote_bit;
+	p->a630.gcc_ddrss_gpu_axi_cbcr = board->gpu.a630_ddrss_gpu_axi_cbcr;
+	p->a630.gcc_debug_mux = board->gpu.a630_gcc_debug_mux;
+	p->a630.gcc_debug_div = board->gpu.a630_gcc_debug_div;
+	p->a630.gcc_debug_cbcr = board->gpu.a630_gcc_debug_cbcr;
+	p->a630.gpucc_pll0_mode = board->gpu.a630_gpucc_pll0_mode;
+	p->a630.gpucc_pll1_mode = board->gpu.a630_gpucc_pll1_mode;
+	p->a630.gpucc_cxo_aon_cbcr = board->gpu.a630_gpucc_cxo_aon_cbcr;
+	p->a630.gpucc_gx_sw_reset = board->gpu.a630_gpucc_gx_sw_reset;
+	p->a630.gpucc_gx_gdscr = board->gpu.a630_gpucc_gx_gdscr;
+	p->a630.gpucc_gx_gmu_cbcr = board->gpu.a630_gpucc_gx_gmu_cbcr;
+	p->a630.gpucc_cx_gdscr = board->gpu.a630_gpucc_cx_gdscr;
+	p->a630.gpucc_ahb_cbcr = board->gpu.a630_gpucc_ahb_cbcr;
+	p->a630.gpucc_cx_gmu_cbcr = board->gpu.a630_gpucc_cx_gmu_cbcr;
+	p->a630.gpucc_cxo_cbcr = board->gpu.a630_gpucc_cxo_cbcr;
+	p->a630.gpucc_gmu_rcgr = board->gpu.a630_gpucc_gmu_rcgr;
+	p->a630.gpucc_cb_cbcr = board->gpu.a630_gpucc_cb_cbcr;
+	p->a630.gpucc_hub_aon_cbcr = board->gpu.a630_gpucc_hub_aon_cbcr;
+	p->a630.gpucc_hub_rcgr = board->gpu.a630_gpucc_hub_rcgr;
+	p->a630.gpucc_hub_cx_int_cbcr = board->gpu.a630_gpucc_hub_cx_int_cbcr;
+	p->a630.gpucc_cx_hw_ctrl = board->gpu.a630_gpucc_cx_hw_ctrl;
+	p->a630.gpucc_gx_domain_misc = board->gpu.a630_gpucc_gx_domain_misc;
+	p->a630.gpucc_smmu_vote_cbcr = board->gpu.a630_gpucc_smmu_vote_cbcr;
+	p->a630.gpucc_debug_mux = board->gpu.a630_gpucc_debug_mux;
+	p->a630.gpucc_debug_div = board->gpu.a630_gpucc_debug_div;
+	p->a630.gpucc_debug_cbcr = board->gpu.a630_gpucc_debug_cbcr;
+	p->a630.smmu_size = board->gpu.a630_smmu_size;
 	p->speed_count = board->gpu.speed_count + 1u;
 	p->default_speed = board->gpu.default_speed;
 	p->speeds[0] = (struct adreno_speed){ 0, 0 };

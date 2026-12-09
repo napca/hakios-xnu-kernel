@@ -177,6 +177,8 @@ void hakios_haptic_quiesce(void);
 #define HAKIOS_MMIO_TEST 1
 #define get haptic_get
 #include "board/board.c"
+void hakios_spmi_lock(void) { }
+void hakios_spmi_unlock(void) { }
 #include "board/haptic.c"
 #undef get
 

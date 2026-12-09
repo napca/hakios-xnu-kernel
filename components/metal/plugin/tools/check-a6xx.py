@@ -108,6 +108,7 @@ def evaluate(expr, env):
         ast.Add: lambda a, b: a + b,
         ast.Sub: lambda a, b: a - b,
         ast.Mult: lambda a, b: a * b,
+        ast.Div: lambda a, b: a // b,   # C's / on integers, which is what the header's constants are
     }
 
     def ev(n):
@@ -130,6 +131,24 @@ def evaluate(expr, env):
     return ev(ast.parse(expr, mode="eval"))
 
 
+def add(items, env, name, expr, line_number, comment, path):
+    """One constant, from `expr`, into the items; the comment after it (not-in-headers, file.xml.h:line)."""
+    marker = re.search(r"not-in-headers:\s*(.*)", comment)
+    src = re.search(r"(\w+\.xml\.h):(\d+)", comment)
+    try:
+        value = evaluate(expr, env)
+    except (ValueError, SyntaxError) as e:
+        sys.exit(f"{path}:{line_number}: cannot evaluate `{expr}` for {name}: {e}")
+    env[name] = value
+    items.append({
+        "name": name,
+        "value": value,
+        "line": line_number,
+        "src": (src.group(1), int(src.group(2))) if src else None,
+        "marker": marker.group(1).strip() if marker else None,
+    })
+
+
 def read_hpp(path):
     """Every constant of a6xx.hpp: name, value, its line, the header line its comment names, its marker."""
     try:
@@ -142,9 +161,12 @@ def read_hpp(path):
     in_enum = False
     for i, line in enumerate(lines, 1):
         code, _, comment = line.partition("//")
-        marker = re.search(r"not-in-headers:\s*(.*)", comment)
-        src = re.search(r"(\w+\.xml\.h):(\d+)", comment)
-        m = re.match(r"\s*(?:inline\s+)?constexpr\s+\w+\s+(\w+)\s*=\s*(.+?)\s*;\s*$", code)
+        m = re.match(r"\s*(?:inline\s+)?constexpr\s+\w+\s+(\w+)\s*=\s*([^,;]+?)\s*;\s*$", code)
+        if not m and re.match(r"\s*(?:inline\s+)?constexpr\s+", code):
+            # two or more of them on one line: `constexpr uint32_t A = 32, B = 16;  // not-in-headers: ...`
+            for m in re.finditer(r"(?:inline\s+)?constexpr\s+\w+\s+(\w+)\s*=\s*([^,;]+?)(?=\s*,\s*\w+\s*=|;)", code):
+                add(items, env, m.group(1), m.group(2).strip(), i, comment, path)
+            continue
         if not m:
             if re.match(r"\s*enum\s+\w+(\s*:\s*\w+)?\s*\{", code):
                 in_enum = True
@@ -156,19 +178,7 @@ def read_hpp(path):
                 m = re.match(r"\s*(\w+)\s*=\s*(.+?)\s*,?\s*$", code)
             if not m:
                 continue
-        name, expr = m.group(1), m.group(2)
-        try:
-            value = evaluate(expr, env)
-        except (ValueError, SyntaxError) as e:
-            sys.exit(f"{path}:{i}: cannot evaluate `{expr}` for {name}: {e}")
-        env[name] = value
-        items.append({
-            "name": name,
-            "value": value,
-            "line": i,
-            "src": (src.group(1), int(src.group(2))) if src else None,
-            "marker": marker.group(1).strip() if marker else None,
-        })
+        add(items, env, m.group(1), m.group(2), i, comment, path)
     return items
 
 

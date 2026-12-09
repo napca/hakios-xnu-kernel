@@ -304,16 +304,24 @@ wled_send(uint32_t raw)
 		}
 	}
 	if (problem == NULL) {
-		problem = hakios_spmi_write(wled_write_base, WLED_SINK_REG_SYNC, 0x0fu);
+		/* WLED4 latches brightness on the rising sync edge (Linux qcom-wled). */
+		problem = hakios_spmi_write(wled_write_base, WLED_SINK_REG_SYNC, 0x00u);
 	}
 	if (problem == NULL) {
-		problem = hakios_spmi_write(wled_write_base, WLED_SINK_REG_SYNC, 0x00u);
+		problem = hakios_spmi_write(wled_write_base, WLED_SINK_REG_SYNC, 0x0fu);
 	}
 	hakios_spmi_unlock();
 	if (problem != NULL) {
 		say("backlight: wled: write %u failed (%s)\n", raw, problem);
 		broken = true;
 		return false;
+	}
+	{
+		static uint32_t wled_logged;
+		if (wled_logged < 24) {
+			wled_logged++;
+			say("backlight: wled: wrote %u\n", raw);
+		}
 	}
 	return true;
 }
@@ -815,6 +823,13 @@ sysctl_level SYSCTL_HANDLER_ARGS
 	} else if (arg1 == &ambient_mlx) {
 		ambient_mlx = value;
 		ambient_source = "virtual";
+	}
+	{
+		static uint32_t sysctl_logged;
+		if (sysctl_logged < 24) {
+			sysctl_logged++;
+			say("backlight: sysctl level=%u auto=%u power=%u\n", user_level, automatic, power);
+		}
 	}
 	bl_poke();
 	return 0;

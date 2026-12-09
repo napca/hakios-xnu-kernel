@@ -5,6 +5,12 @@
 static efi_block_io *
 find_log_partition(void)
 {
+#ifdef HAKIOS_LOADER_NO_RAW_LOG
+	/* A GPT name is not ownership: some Android ROMs mount "logdump" as /metadata.
+	 * A test image can forbid raw persistence even if its UEFI exposes block protocols.
+	 * Logs remain staged in RAM/console; this flag does not authorize any other writes. */
+	return NULL;
+#else
 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
 	static const char16 want[] = LOG_PARTITION;
@@ -35,6 +41,7 @@ find_log_partition(void)
 	}
 	BS->free_pool(handles);
 	return NULL;
+#endif
 }
 
 /*

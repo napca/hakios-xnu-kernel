@@ -118,6 +118,7 @@ static int hm_print_fd = -1;    /* where hm_print writes: stderr, the console, o
  * stdout is nowhere, so the window server's lines -- the client this plug-in is for -- reached no log while they went
  * to stdout; one write keeps two threads' lines from interleaving. Flushed every time for the same reason as before:
  * the processes that reach a refusal are the ones that then abort, and a line not written dies with them. */
+#include "profile_log.h"
 static void
 hm_print(const char *fmt, ...)
 {
@@ -135,6 +136,24 @@ hm_print(const char *fmt, ...)
 		line[sizeof(line) - 2] = '\n';   /* (cut: the line still ends where a line ends) */
 	}
 	va_end(ap);
+	/* Opt-in low-volume capture: preserve canary warnings independently of the
+	 * timing budget. This changes logging only, not command or fence behavior. */
+	{
+		static int focused = -1;
+		static unsigned timedLines;
+		if (focused < 0) {
+			char args[1024] = {0};
+			size_t size = sizeof(args) - 1;
+			focused = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+			    strstr(args, "metal_profile_focus=1") != NULL;
+		}
+		if (focused) {
+			const char *message = line + n;
+			if (!hm_profile_log_selected(getprogname(), message)) return;
+			if (strncmp(message, "canary:", 7) != 0 &&
+			    __atomic_fetch_add(&timedLines, 1, __ATOMIC_RELAXED) >= 240) return;
+		}
+	}
 	/* An application's stderr is /dev/null (a launchd job's is the log); there the line goes to the console instead, as
 	 * libhakios.sb.dylib's does in the programs it is given to, so that what this plug-in says inside Maps is read too */
 	{
@@ -7056,6 +7075,9 @@ HM_REFUSES_OUT_LOUD
 	if (_cb != NULL) {
 		hakios_metal_cb_skip_refused(_cb, !hm_strict());
 		hakios_metal_cb_set_profile(_cb, hm_fps_on());
+		const BOOL noDedup = hm_boot_arg_set("metal_nodedup=1");
+		hakios_metal_cb_set_dedup_regs(_cb, !noDedup);
+		if (noDedup) HM_ONCE("full per-draw state, register/program deduplication disabled (metal_nodedup=1)\n");
 		hakios_metal_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
 		hakios_metal_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		hakios_metal_cb_set_gmem_binning(_cb, hm_binning_on());

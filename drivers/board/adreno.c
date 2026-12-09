@@ -1,7 +1,9 @@
 /*
- * The GPU: an Adreno of the A660 family (642, 642L, 643), woken step by step up to a picture that
+ * The GPU: an Adreno of the A660 family (642, 642L, 643, 660), or of the A630 family the SDM845 has,
+ * woken step by step up to a picture that
  * it fills and the panel shows. Where its blocks are is the SoC file's adreno { }, what differs
- * from one GPU to the next the board's gpu { }; nothing here is touched unless a boot-arg asks for it.
+ * from one GPU to the next the board's gpu { } (the a630-* keys: where the A630's clock controllers
+ * and the registers around them are); nothing here is touched unless a boot-arg asks for it.
  *
  * Boot-arg gpu=1, on the phone and with the GPU's firmware in the small image: the GPU is
  * started while the system starts and kept for the window server to draw with (the service
@@ -69,8 +71,11 @@
  *   adreno_keep=1      with adreno=21: the GPU is not stopped again but kept for the system to draw
  *                      with, through the service HakiosGPU (see "the GPU kept on" below); it is
  *                      given back when the run ends (adreno_dirty=1: left as a panic leaves it)
- *   adreno_speed=N     step 17 asks the GMU for the 3D core's Nth speed: 1 315 MHz, 2 450 MHz,
- *                      3 550 MHz (the default: the most this phone's GPU is rated for)
+ *   adreno_speed=N     step 17 asks the GMU for the 3D core's Nth speed of the board's table
+ *                      (beryllium: 1 257, 2 342, 3 414, 4 596, 5 710 MHz; the default is the
+ *                      board's default-speed, beryllium's 596 MHz) and, on the A630, brings
+ *                      the core up at 257 MHz first, as dipper's mi8gpu_level does, and the
+ *                      DCVS request that follows then moves it to the speed asked for
  *   adreno_blind=1     step 20 starts the command processor with its microcode nowhere, and
  *   adreno_stream1=N   step 18 leaves the core's second stream out (0) or gives it an empty
  *                      context of its own (2): what the SMMU then records shows what the core
@@ -117,19 +122,20 @@
 
 static const struct adreno_board_profile *gpu_profile;
 
-static const char *
-adreno_fw(const char *suffix, char *buf, size_t n)
-{
-	const char *prefix = (gpu_profile && (gpu_profile->chip_id >> 16) == 0x0603) ? "a630" : "a660";
-
-	snprintf(buf, n, "%s_%s", prefix, suffix);
-	return buf;
-}
-
 static bool
 adreno_is_a630(void)
 {
-	return gpu_profile != NULL && (gpu_profile->chip_id >> 16) == 0x0603;
+	/* core, major, minor, patch: A630 is 6.3.0, not every 6.3.x (A635/642L is 6.3.5). */
+	return gpu_profile != NULL && (gpu_profile->chip_id & 0xffffff00u) == 0x06030000u;
+}
+
+static const char *
+adreno_fw(const char *suffix, char *buf, size_t n)
+{
+	const char *prefix = adreno_is_a630() ? "a630" : "a660";
+
+	snprintf(buf, n, "%s_%s", prefix, suffix);
+	return buf;
 }
 
 static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
@@ -348,12 +354,14 @@ wait_for(struct block *b, uint32_t offset, uint32_t mask, uint32_t value, uint32
  * gcc-sc7280.c. The touch screen driver uses this controller too.
  */
 static struct block gcc = { "gcc", 0, 0x80000 };                        /* soc: clocks { } gcc */
-#define GCC_PLL_VOTE            (adreno_is_a630() ? 0x52004 : 0x52000)         /* bit 15: gcc_gpu_gpll0_clk_src (600 MHz), bit 16: ..._div_clk_src (300 MHz) */
-#define GCC_PLL_VOTE_GPU_DIV    (1u << 16)
+/* The 600 MHz PLL's two taps (the SDM845's: bit 15 gcc_gpu_gpll0_clk_src, bit 16 ..._div_clk_src, the 300 MHz
+ * one taken below); where their votes are and which bit is the one asked for are the board's (gpu { }). */
+#define GCC_PLL_VOTE            (a630_registers()->gcc_pll_vote)
+#define GCC_PLL_VOTE_GPU_DIV    (1u << a630_registers()->gcc_pll_vote_bit)
 #define GCC_GPU_CFG_AHB_CBCR    0x71004
 #define GCC_GPU_MEMNOC_GFX_CBCR 0x7100c
 #define GCC_GPU_SNOC_DVM_GFX_CBCR 0x71018
-#define GCC_DDRSS_GPU_AXI_CBCR  (adreno_is_a630() ? 0x44038 : 0x71154)
+#define GCC_DDRSS_GPU_AXI_CBCR  (adreno_is_a630() ? a630_registers()->gcc_ddrss_gpu_axi_cbcr : 0x71154)
 #define CBCR_ENABLE             (1u << 0)       /* a clock's control register: on */
 #define CBCR_OFF                (1u << 31)      /* ... and whether it is in fact off */
 
@@ -365,6 +373,70 @@ static struct block gcc = { "gcc", 0, 0x80000 };                        /* soc: 
 #include "cmd_db.h"
 
 static const struct cmd_db_header *cmd_db;
+
+/*
+ * An Adreno of the A630 family -- the SDM845's, 630 and 630 v2: the same registers under another GMU's
+ * firmware -- has registers whose places are not the A660 family's: the global clock controller's votes
+ * and the GPU's bus clock, the GPU's debug multiplexer in it, the rate generators in the GPU's own clock
+ * controller, the low side of its SMMU. Those are the board's (gpu { } of its file, the a630-* keys),
+ * written down once here; the SC7280's (SM7325) numbers are the default, so that every board ported
+ * before them is as it was. Nothing else of this file is per-GPU beyond its profile.
+ */
+struct adreno_a630_registers {
+	uint32_t gcc_pll_vote, gcc_pll_vote_bit, gcc_ddrss_gpu_axi_cbcr;
+	uint32_t gcc_debug_mux, gcc_debug_div, gcc_debug_cbcr;
+	uint32_t gpucc_pll0_mode, gpucc_pll1_mode, gpucc_cxo_aon_cbcr, gpucc_gx_sw_reset, gpucc_gx_gdscr;
+	uint32_t gpucc_gx_gmu_cbcr, gpucc_cx_gdscr, gpucc_ahb_cbcr, gpucc_cx_gmu_cbcr, gpucc_cxo_cbcr;
+	uint32_t gpucc_gmu_rcgr, gpucc_cb_cbcr, gpucc_hub_aon_cbcr, gpucc_hub_rcgr, gpucc_hub_cx_int_cbcr;
+	uint32_t gpucc_cx_hw_ctrl, gpucc_gx_domain_misc, gpucc_smmu_vote_cbcr;
+	uint32_t gpucc_debug_mux, gpucc_debug_div, gpucc_debug_cbcr;
+	uint32_t smmu_size;
+};
+
+/* The board's, once (gpu_profile is set by hakios_adreno_init() before the first step; a board that says
+ * nothing of one gets the SC7280's place for it) */
+static const struct adreno_a630_registers *
+a630_registers(void)
+{
+	static struct adreno_a630_registers registers;
+	static bool made;
+	const struct adreno_board_profile *p = gpu_profile;
+
+	if (!made) {
+		made = true;
+		#define A630_SET(field, unless) (registers.field = p == NULL || p->a630.field == 0 ? (unless) : p->a630.field)
+		A630_SET(gcc_pll_vote, 0x52000);
+		A630_SET(gcc_pll_vote_bit, 16);
+		A630_SET(gcc_ddrss_gpu_axi_cbcr, 0x71154);
+		A630_SET(gcc_debug_mux, 0x62000);
+		A630_SET(gcc_debug_div, 0x62004);
+		A630_SET(gcc_debug_cbcr, 0x62008);
+		A630_SET(gpucc_pll0_mode, 0x0000);
+		A630_SET(gpucc_pll1_mode, 0x0100);
+		A630_SET(gpucc_cxo_aon_cbcr, 0x1004);
+		A630_SET(gpucc_gx_sw_reset, 0x1008);
+		A630_SET(gpucc_gx_gdscr, 0x100c);
+		A630_SET(gpucc_gx_gmu_cbcr, 0x1064);
+		A630_SET(gpucc_cx_gdscr, 0x106c);
+		A630_SET(gpucc_ahb_cbcr, 0x1078);
+		A630_SET(gpucc_cx_gmu_cbcr, 0x1098);
+		A630_SET(gpucc_cxo_cbcr, 0x109c);
+		A630_SET(gpucc_gmu_rcgr, 0x1120);
+		A630_SET(gpucc_cb_cbcr, 0x1170);
+		A630_SET(gpucc_hub_aon_cbcr, 0x1178);
+		A630_SET(gpucc_hub_rcgr, 0x117c);
+		A630_SET(gpucc_hub_cx_int_cbcr, 0x1204);
+		A630_SET(gpucc_cx_hw_ctrl, 0x1540);
+		A630_SET(gpucc_gx_domain_misc, 0x158c);
+		A630_SET(gpucc_smmu_vote_cbcr, 0x5000);
+		A630_SET(gpucc_debug_mux, 0x1568);
+		A630_SET(gpucc_debug_div, 0x156c);
+		A630_SET(gpucc_debug_cbcr, 0x1570);
+		A630_SET(smmu_size, 0x10000);
+		#undef A630_SET
+	}
+	return &registers;
+}
 
 /*
  * Where RPMh has a resource (0: nowhere) and, for a supply rail, the levels it knows: the GMU's
@@ -687,11 +759,17 @@ step_clocks(void)
 		return false;
 	}
 	announce("in the global clock controller: ask for the 300 MHz tap for the GPU; the GPU's bus and memory clocks on");
-	gcc_ours.pll_vote = gcc_ours.pll_vote || !(rd(gcc.base + GCC_PLL_VOTE) & GCC_PLL_VOTE_GPU_DIV);
+	gcc_ours.pll_vote = gcc_ours.pll_vote || !(rd(gcc.base + GCC_PLL_VOTE) & GCC_PLL_VOTE_GPU_DIV) || adreno_is_a630();
 	gcc_ours.memnoc = gcc_ours.memnoc || !(rd(gcc.base + GCC_GPU_MEMNOC_GFX_CBCR) & CBCR_ENABLE);
 	gcc_ours.snoc = gcc_ours.snoc || !(rd(gcc.base + GCC_GPU_SNOC_DVM_GFX_CBCR) & CBCR_ENABLE);
 	gcc_ours.ddrss = gcc_ours.ddrss || !(rd(gcc.base + GCC_DDRSS_GPU_AXI_CBCR) & CBCR_ENABLE);
 	set(&gcc, "pll votes", GCC_PLL_VOTE, GCC_PLL_VOTE_GPU_DIV);
+	/*
+	 * On an A630 the vote is the 300 MHz branch of the GPU's own 600 MHz tap, and its register is
+	 * the branch's enable (gcc-sdm845.c: gcc_gpu_gpll0_div_clk_src, enable_reg 0x52004, bit 16,
+	 * with no halt bit to wait on: BRANCH_HALT_DELAY). Linux and the vendor's driver ask for it
+	 * once and never give it back; the vote above is that write.
+	 */
 	if (!clock_on(&gcc, "gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR, false) ||
 	    !clock_on(&gcc, "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_GFX_CBCR, true) ||
 	    !clock_on(&gcc, "ddrss_gpu_axi", GCC_DDRSS_GPU_AXI_CBCR, false)) {
@@ -726,10 +804,8 @@ step_clocks(void)
  * result as "clk_measure"; registers, selections and procedure are its debugcc-yupik.c and
  * clk-debug.c (mainline Linux has no counterpart).
  */
-#define GCC_DEBUG_MUX           0x62000         /* [9:0] which clock goes to the counter */
+/* [9:0]: which clock of the GPU's clock controller GCC's counter is given (Linux's debugcc-sdm845.c: gpu_cc) */
 #define GCC_DEBUG_MUX_GPUCC     (gpu_profile ? gpu_profile->gcc_debug_gpucc : 0x146)
-#define GCC_DEBUG_DIV           0x62004         /* [3:0] divider - 1; both controllers divide by 2 */
-#define GCC_DEBUG_CBCR          0x62008
 #define GCC_XO_DIV4_CBCR        0x6200c         /* the counter's time base: the crystal / 4, 4.8 MHz */
 #define GCC_MEASURE_CTL         0x62038         /* [19:0] how many ticks of the time base to count for */
 #define MEASURE_RUN             (1u << 20)
@@ -739,9 +815,7 @@ step_clocks(void)
 #define MEASURE_BRIEF           0x1000          /* ticks: a millisecond */
 #define MEASURE_FULL            0x20000         /* 27 ms */
 #define MEASURE_FAILED          0xffffffffu
-#define GPUCC_DEBUG_DIV         0x10fc
-#define GPUCC_DEBUG_CBCR        0x1100
-#define GPUCC_DEBUG_MUX         0x1568          /* [7:0] which of the GPU's clocks */
+/* the GPU clock controller's debug multiplexer ([7:0] which of the GPU's clocks): GPUCC_PLACE below */
 #define GPUCC_DEBUG_CXO_AON     0x0b
 #define GPUCC_DEBUG_GX_GFX3D    0x0d            /* the 3D core's own clock */
 #define GPUCC_DEBUG_GX_GMU      0x11
@@ -751,6 +825,61 @@ step_clocks(void)
 #define GPUCC_DEBUG_HUB_CX_INT  0x1c
 #define GPUCC_DEBUG_CB          0x26
 #define GPUCC_DEBUG_HUB_AON     0x27
+
+/*
+ * A630's GPU clock controller is laid out differently from the SM7325's and its places are the
+ * board's (gpu { } a630-*): these follow the structure when a profile has them, the SM7325's
+ * numbers when not.
+ */
+#define A630_PLACE(field, sm7325)       (adreno_is_a630() ? a630_registers()->field : (sm7325))
+#undef GCC_DEBUG_MUX
+#define GCC_DEBUG_MUX           A630_PLACE(gcc_debug_mux, 0x62000)      /* [9:0]: which clock; ... */
+#undef GCC_DEBUG_DIV
+#define GCC_DEBUG_DIV           A630_PLACE(gcc_debug_div, 0x62004)     /* [3:0]: divider - 1, both divide by 2 */
+#undef GCC_DEBUG_CBCR
+#define GCC_DEBUG_CBCR          A630_PLACE(gcc_debug_cbcr, 0x62008)
+#undef GPUCC_PLL0_MODE
+#define GPUCC_PLL0_MODE         A630_PLACE(gpucc_pll0_mode, 0x0000)
+#undef GPUCC_PLL1_MODE
+#define GPUCC_PLL1_MODE         A630_PLACE(gpucc_pll1_mode, 0x0100)
+#undef GPUCC_CXO_AON_CBCR
+#define GPUCC_CXO_AON_CBCR      A630_PLACE(gpucc_cxo_aon_cbcr, 0x1004)
+#undef GPUCC_GX_SW_RESET
+#define GPUCC_GX_SW_RESET       A630_PLACE(gpucc_gx_sw_reset, 0x1008)
+#undef GPUCC_GX_GDSCR
+#define GPUCC_GX_GDSCR          A630_PLACE(gpucc_gx_gdscr, 0x100c)
+#undef GPUCC_GX_GMU_CBCR
+#define GPUCC_GX_GMU_CBCR       A630_PLACE(gpucc_gx_gmu_cbcr, 0x1064)
+#undef GPUCC_CX_GDSCR
+#define GPUCC_CX_GDSCR          A630_PLACE(gpucc_cx_gdscr, 0x106c)
+#undef GPUCC_AHB_CBCR
+#define GPUCC_AHB_CBCR          A630_PLACE(gpucc_ahb_cbcr, 0x1078)
+#undef GPUCC_CX_GMU_CBCR
+#define GPUCC_CX_GMU_CBCR       A630_PLACE(gpucc_cx_gmu_cbcr, 0x1098)
+#undef GPUCC_CXO_CBCR
+#define GPUCC_CXO_CBCR          A630_PLACE(gpucc_cxo_cbcr, 0x109c)
+#undef GPUCC_GMU_RCGR
+#define GPUCC_GMU_RCGR          A630_PLACE(gpucc_gmu_rcgr, 0x1120)
+#undef GPUCC_CB_CBCR
+#define GPUCC_CB_CBCR           A630_PLACE(gpucc_cb_cbcr, 0x1170)
+#undef GPUCC_HUB_AON_CBCR
+#define GPUCC_HUB_AON_CBCR      A630_PLACE(gpucc_hub_aon_cbcr, 0x1178)
+#undef GPUCC_HUB_RCGR
+#define GPUCC_HUB_RCGR          A630_PLACE(gpucc_hub_rcgr, 0x117c)
+#undef GPUCC_HUB_CX_INT_CBCR
+#define GPUCC_HUB_CX_INT_CBCR   A630_PLACE(gpucc_hub_cx_int_cbcr, 0x1204)
+#undef GPUCC_CX_HW_CTRL
+#define GPUCC_CX_HW_CTRL        A630_PLACE(gpucc_cx_hw_ctrl, 0x1540)
+#undef GPUCC_GX_DOMAIN_MISC
+#define GPUCC_GX_DOMAIN_MISC    A630_PLACE(gpucc_gx_domain_misc, 0x158c)
+#undef GPUCC_SMMU_VOTE_CBCR
+#define GPUCC_SMMU_VOTE_CBCR    A630_PLACE(gpucc_smmu_vote_cbcr, 0x5000)
+#undef GPUCC_DEBUG_MUX
+#define GPUCC_DEBUG_MUX         A630_PLACE(gpucc_debug_mux, 0x1568)
+#undef GPUCC_DEBUG_DIV
+#define GPUCC_DEBUG_DIV         A630_PLACE(gpucc_debug_div, 0x10fc)
+#undef GPUCC_DEBUG_CBCR
+#define GPUCC_DEBUG_CBCR        A630_PLACE(gpucc_debug_cbcr, 0x1100)
 
 /* Let the counter run for so many ticks of its time base; what it counted of the clock on its input. */
 static uint32_t
@@ -1247,41 +1376,84 @@ to_memory(vm_offset_t start, vm_size_t size)
 	hakios_barrier();
 }
 
-#define SPACE_TABLES            1024            /* 2 GB of addresses, were they all in use */
+#define SPACE_TABLES_INLINE     64              /* larger spaces grow the list with the kernel's memory */
 
 struct gpu_space {
 	const char *name;
 	uint32_t context;               /* which of the SMMU's */
 	uint32_t control;               /* bits of its control register besides the usual */
-	uint32_t table_count;
-	uint64_t *root;
-	struct {
+	uint32_t table_count;           /* tables still reachable from the root */
+	uint32_t table_retired;         /* detached, but not reusable until the SMMU's TLB has been invalidated */
+	uint32_t table_made;            /* entries available in the list (active, then retired) */
+	struct gpu_space_table {
 		uint64_t phys;
 		uint64_t *table;
 		bool changed;           /* since it was last written out of this processor's cache (space_commit()) */
-	} tables[SPACE_TABLES];
+	} tables_inline[SPACE_TABLES_INLINE], *tables;
+	uint64_t *root;                         /* the first table made (it is never dropped) */
 	uint64_t *last_entry, *last_table;      /* the level 2 entry looked up last, and its table */
 	uint32_t last_changed;                  /* the table an entry was written in last */
 };
 
+/* Tables share a kernel page. Detached 4K tables are pooled only after the SMMU cannot walk them any more. */
+static vm_offset_t space_spare;
+static unsigned space_spare_left;
+static uint64_t *space_reusable;
+
+static bool
+space_table_room(struct gpu_space *space)
+{
+	if (space->tables == NULL) {
+		space->tables = space->tables_inline;
+		space->table_made = SPACE_TABLES_INLINE;
+	}
+	if (space->table_count + space->table_retired < space->table_made) {
+		return true;
+	}
+	if (space->table_made > UINT32_MAX / 2) {
+		return false;
+	}
+	vm_size_t bytes = round_page((vm_size_t)space->table_made * 2 * sizeof(space->tables[0]));
+	vm_offset_t memory = 0;
+
+	if (kmem_alloc(kernel_map, &memory, bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)memory, space->tables, (space->table_count + space->table_retired) * sizeof(space->tables[0]));
+	if (space->tables != space->tables_inline) {
+		kmem_free(kernel_map, (vm_offset_t)space->tables, round_page((vm_size_t)space->table_made * sizeof(space->tables[0])));
+	}
+	space->tables = (struct gpu_space_table *)memory;
+	space->table_made = (uint32_t)(bytes / sizeof(space->tables[0]));
+	return true;
+}
+
 static uint64_t *
 space_new_table(struct gpu_space *space)
 {
-	static vm_offset_t spare;
-	static unsigned spare_left;
 	uint64_t *table;
 
-	if (space->table_count == SPACE_TABLES) {
+	if (!space_table_room(space)) {
 		return NULL;
 	}
-	if (spare_left == 0) {
-		if (kmem_alloc(kernel_map, &spare, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
-		    KERN_SUCCESS) {
-			return NULL;
+	if (space_reusable != NULL) {
+		table = space_reusable;
+		space_reusable = *(uint64_t **)table;
+		bzero(table, 4096);
+	} else {
+		if (space_spare_left == 0) {
+			if (kmem_alloc(kernel_map, &space_spare, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
+			    KERN_SUCCESS) {
+				return NULL;
+			}
+			space_spare_left = PAGE_SIZE / 4096;
 		}
-		spare_left = PAGE_SIZE / 4096;
+		table = (uint64_t *)(space_spare + PAGE_SIZE - 4096 * space_spare_left--);
 	}
-	table = (uint64_t *)(spare + PAGE_SIZE - 4096 * spare_left--);
+	if (space->table_retired != 0) {
+		/* The active list grows into the first retired entry; preserve it at the far end. */
+		space->tables[space->table_count + space->table_retired] = space->tables[space->table_count];
+	}
 	space->tables[space->table_count].phys = kvtophys((vm_offset_t)table);
 	/*
 	 * (zeroed in this processor's cache: memory under it holds whatever was there before. Once an entry leads here
@@ -1293,17 +1465,26 @@ space_new_table(struct gpu_space *space)
 	return table;
 }
 
-/* The table an entry of a higher table leads to; made if the entry is empty. */
 /* An entry of one of the tables has been written: that table is to go out to memory. */
 static void
 space_changed(struct gpu_space *space, const uint64_t *entry)
 {
-	if ((uintptr_t)entry - (uintptr_t)space->tables[space->last_changed].table < 4096) {
-		space->tables[space->last_changed].changed = true;      /* page after page of one buffer */
+	uint32_t i = space->last_changed;
+	uintptr_t at = (uintptr_t)entry, table;
+
+	if (space->table_count == 0) {
 		return;
 	}
-	for (uint32_t i = space->table_count; i-- > 0;) {
-		if ((uintptr_t)entry - (uintptr_t)space->tables[i].table < 4096) {
+	if (i >= space->table_count) {
+		i = space->last_changed = 0;
+	}
+	table = (uintptr_t)space->tables[i].table;
+	if (at - table < 4096) {
+		space->tables[i].changed = true;        /* page after page of one buffer */
+		return;
+	}
+	for (i = space->table_count; i-- > 0;) {
+		if (at - (uintptr_t)space->tables[i].table < 4096) {
 			space->tables[i].changed = true;
 			space->last_changed = i;
 			return;
@@ -1315,7 +1496,7 @@ space_changed(struct gpu_space *space, const uint64_t *entry)
 static void
 space_commit(struct gpu_space *space)
 {
-	for (uint32_t i = 0; i < space->table_count; i++) {
+	for (uint32_t i = 0; i < space->table_count + space->table_retired; i++) {
 		if (space->tables[i].changed) {
 			to_memory((vm_offset_t)space->tables[i].table, 4096);
 			space->tables[i].changed = false;
@@ -1323,23 +1504,64 @@ space_commit(struct gpu_space *space)
 	}
 }
 
-static uint64_t *
-space_next(struct gpu_space *space, uint64_t *entry, bool make)
+static bool
+space_all_empty(const uint64_t *table)
 {
-	uint64_t *table;
+	for (unsigned i = 0; i < 512; i++) {
+		if (table[i] != 0) {
+			return false;
+		}
+	}
+	return true;
+}
 
+/* Move a detached table out of the active list, without reusing any of its memory before TLB synchronization. */
+static void
+space_table_drop(struct gpu_space *space, uint64_t *table)
+{
+	for (uint32_t i = 0; i < space->table_count; i++) {
+		if (space->tables[i].table == table) {
+			struct gpu_space_table dropped = space->tables[i];
+
+			space->tables[i] = space->tables[--space->table_count];
+			space->tables[space->table_count] = dropped;
+			space->table_retired++;
+			space->last_changed = 0;
+			return;
+		}
+	}
+}
+
+/* Only after space_commit() and a successful TLB invalidation (or with the context off). */
+static void
+space_reclaim(struct gpu_space *space)
+{
+	for (uint32_t i = space->table_count; i < space->table_count + space->table_retired; i++) {
+		uint64_t *table = space->tables[i].table;
+
+		*(uint64_t **)table = space_reusable;
+		space_reusable = table;
+	}
+	space->table_retired = 0;
+}
+
+/* The table an entry of a higher table leads to; made only if the entry is empty and make is true. */
+static uint64_t *
+space_table_for(struct gpu_space *space, uint64_t *entry, bool make)
+{
 	if (*entry & 1) {
 		for (uint32_t i = 0; i < space->table_count; i++) {
 			if (space->tables[i].phys == (*entry & PTE_ADDRESS)) {
 				return space->tables[i].table;
 			}
 		}
+		return NULL;                   /* an unknown table is not silently replaced under the SMMU */
+	}
+	if (*entry != 0 || !make) {
 		return NULL;
 	}
-	if (!make) {
-		return NULL;
-	}
-	table = space_new_table(space);
+	uint64_t *table = space_new_table(space);
+
 	if (table != NULL) {
 		*entry = kvtophys((vm_offset_t)table) | PTE_TABLE;
 		space_changed(space, entry);
@@ -1347,7 +1569,7 @@ space_next(struct gpu_space *space, uint64_t *entry, bool make)
 	return table;
 }
 
-/* One 4K page; with phys and attributes 0, none there any more (an address without tables had none: none are made for it). */
+/* One 4K page; with phys and attributes 0, none there any more (an unmap never makes tables). */
 static bool
 space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t attributes)
 {
@@ -1360,14 +1582,14 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 	if (space->root == NULL && (unmap || (space->root = space_new_table(space)) == NULL)) {
 		return unmap;
 	}
-	level2 = space_next(space, &space->root[address >> 30 & 0x1ff], !unmap);
+	level2 = space_table_for(space, &space->root[address >> 30 & 0x1ff], !unmap);
 	if (level2 == NULL) {
 		return unmap;
 	}
 	if (space->last_entry == &level2[address >> 21 & 0x1ff]) {
-		level3 = space->last_table;             /* page after page of one buffer: the same table */
+		level3 = space->last_table;
 	} else {
-		level3 = space_next(space, &level2[address >> 21 & 0x1ff], !unmap);
+		level3 = space_table_for(space, &level2[address >> 21 & 0x1ff], !unmap);
 		space->last_entry = &level2[address >> 21 & 0x1ff];
 		space->last_table = level3;
 	}
@@ -1377,6 +1599,17 @@ space_map(struct gpu_space *space, uint64_t address, uint64_t phys, uint64_t att
 	}
 	level3[address >> 12 & 0x1ff] = unmap ? 0 : phys | attributes | PTE_PAGE;
 	space_changed(space, level3);
+	if (unmap && space_all_empty(level3)) {
+		level2[address >> 21 & 0x1ff] = 0;
+		space_changed(space, level2);
+		space->last_entry = space->last_table = NULL;
+		space_table_drop(space, level3);
+		if (space_all_empty(level2)) {
+			space->root[address >> 30 & 0x1ff] = 0;
+			space_changed(space, space->root);
+			space_table_drop(space, level2);
+		}
+	}
 	return true;
 }
 
@@ -2203,6 +2436,24 @@ struct hfi_perf_table {
 		uint32_t vote, khz;
 	} gmu[4];
 };
+/*
+ * The A630's GMU speaks the older HFI: one pair of words per speed, {vote, MHz}, and the GMU's
+ * own speeds at word 35 (a6xx_hfi.h: a6xx_hfi_msg_perf_table_v1, which Linux sends when
+ * gmu->legacy, true for the A630 family; the vendor's a6xx_hfi.c the same). The firmware reads
+ * the table by that stride whatever it is sent: a v2 three-word entry here shifts every speed
+ * after the first onto another's words, and the speed it then programs is not the one asked for
+ * (342 MHz's index landed on 257, 596 MHz's on the word pair that reads as ~12.6 GHz and takes
+ * the 3D core's clock away).
+ */
+struct hfi_perf_table_v1 {
+	uint32_t header, gpu_levels, gmu_levels;
+	struct {
+		uint32_t vote, mhz;
+	} gpu[16];
+	struct {
+		uint32_t vote, mhz;
+	} gmu[4];
+};
 struct hfi_bw_table {
 	uint32_t header, levels, cnoc_commands, ddr_commands, cnoc_wait, ddr_wait;
 	uint32_t cnoc_address[6], cnoc_data[2][6], ddr_address[8], ddr_data[16][8];
@@ -2211,6 +2462,16 @@ struct hfi_bw_table_a630 {
 	uint32_t header, levels, ddr_wait, ddr_commands, cnoc_commands;
 	uint32_t ddr_address[8], ddr_data[16][8], cnoc_address[6], cnoc_data[2][6];
 };
+
+/*
+ * The GMU's own speeds (a6xx_gmu_rpmh_arc_votes_init's "cx" entries: a6xx_hfi.c, a6xx_catalog.c):
+ * "off", then 200 MHz, enough for the housekeeping the GMU does by itself. The supply level of each
+ * is the SM7325's (the vendor's choice for the A660 family there); the "off" entry's is read from
+ * the board's, cx.lvl's lowest level whatever it is.
+ */
+#define GMU_SPEEDS              2
+#define GMU_LEVEL_MHZ           200
+#define GMU_LEVEL_48            48
 
 static uint32_t hfi_number;
 static bool post_mortem_done;
@@ -2412,6 +2673,8 @@ static struct block gpu = { "gpu", 0, 0x40000 };                        /* soc: 
 #define RBBM_INT_0_STATUS       GPU_WORD(0x0201)
 #define RBBM_STATUS             GPU_WORD(0x0210)
 #define RBBM_CLOCK_CNTL         GPU_WORD(0x00ae)
+#define RBBM_CLOCK_CNTL3        GPU_WORD(0x00ca)        /* the TPs' clock gating, for the A630's {"hw_init"} table */
+#define RBBM_CLOCK_HYST3        GPU_WORD(0x00e8)
 #define CP_RB_BASE              GPU_WORD(0x0800)
 #define GMU_CORE_REQUEST        (1u << 30)      /* of host2gmu_intr_set: keep the 3D core up for us; bit 31: no more */
 #define GMU_CORE_GRANTED        (1u << 31)      /* of gmu2host_intr_info */
@@ -2431,6 +2694,7 @@ step_core_power(void)
 {
 	const struct adreno_speed *speeds;
 	static struct hfi_perf_table perf;
+	static struct hfi_perf_table_v1 perf_v1;
 	static struct hfi_bw_table bw;
 	static struct hfi_bw_table_a630 bw_a630;
 	uint32_t core_start[2] = { 0, 0 }, start[1] = { 0 }, vote[4] = { 0, 1, 3, HFI_NO_INDEX }, granted = 0, speed = 0;
@@ -2450,24 +2714,34 @@ step_core_power(void)
 		printf("adreno: %u: RPMh's list lacks one of the rails\n", step);
 		return false;
 	}
-	perf.gpu_levels = gpu_profile->speed_count;
+	perf.gpu_levels = perf_v1.gpu_levels = gpu_profile->speed_count;
 	vote[2] = gpu_profile->default_speed;
 	for (unsigned i = 0; i < perf.gpu_levels; i++) {
 		perf.gpu[i].khz = speeds[i].khz;
 		perf.gpu[i].acd = 0xffffffff;           /* no adaptive clocking */
+		perf_v1.gpu[i].mhz = speeds[i].khz / 1000;      /* HFI v1's speeds are MHz (a6xx_hfi.c) */
 		if (!rail_vote(speeds[i].level, gfx, gfx_levels, mx, mx_levels, &perf.gpu[i].vote)) {
 			printf("adreno: %u: RPMh has no level %u for the 3D core's rail\n", step, speeds[i].level);
 			return false;
 		}
+		perf_v1.gpu[i].vote = perf.gpu[i].vote;
 	}
-	perf.gmu_levels = 2;
-	perf.gmu[1].khz = 200000;
+	perf.gmu_levels = perf_v1.gmu_levels = GMU_SPEEDS;
+	perf.gmu[1].khz = GMU_LEVEL_MHZ * 1000;
+	perf_v1.gmu[1].mhz = GMU_LEVEL_MHZ;
 	if (!rail_vote(0, cx, cx_levels, mx, mx_levels, &perf.gmu[0].vote) ||
-	    !rail_vote(48, cx, cx_levels, mx, mx_levels, &perf.gmu[1].vote)) {  /* "minimum SVS", the vendor's choice */
+	    !rail_vote(GMU_LEVEL_48, cx, cx_levels, mx, mx_levels, &perf.gmu[1].vote)) {  /* "minimum SVS", the vendor's choice */
 		return false;
 	}
+	perf_v1.gmu[0].vote = perf.gmu[0].vote;
+	perf_v1.gmu[1].vote = perf.gmu[1].vote;
 	printf("adreno: %u: votes: 3D core %#x %#x %#x %#x, GMU %#x %#x\n", step, perf.gpu[0].vote, perf.gpu[1].vote,
-	    perf.gpu[2].vote, perf.gpu[3].vote, perf.gmu[0].vote, perf.gmu[1].vote);
+	    perf.gpu_levels > 2 ? perf.gpu[2].vote : 0, perf.gpu_levels > 3 ? perf.gpu[3].vote : 0, perf.gmu[0].vote,
+	    perf.gmu[1].vote);
+	for (unsigned i = 0; i < perf.gpu_levels && i < 8; i++) {
+		printf("adreno: %u: the 3D core's speed %u: %u MHz, level %u, vote %#x\n", step, i, speeds[i].khz / 1000,
+		    speeds[i].level, perf.gpu[i].vote);
+	}
 
 	bw.levels = 1;
 	bw.ddr_commands = 3;
@@ -2498,7 +2772,9 @@ step_core_power(void)
 		/* A630 GMU does not do dynamic bus scaling; send a single empty entry. */
 		bw_a630.levels = 1;
 	}
-	if (!hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4) ||
+	if (!(adreno_is_a630()
+	        ? hfi_send("the table of speeds (HFI v1)", HFI_PERF_TABLE, &perf_v1.header, sizeof(perf_v1) / 4)
+	        : hfi_send("the table of speeds", HFI_PERF_TABLE, &perf.header, sizeof(perf) / 4)) ||
 	    !hfi_send("the table of bus votes", HFI_BW_TABLE, adreno_is_a630() ? &bw_a630.header : &bw.header,
 	        (adreno_is_a630() ? sizeof(bw_a630) : sizeof(bw)) / 4) ||
 	    (!adreno_is_a630() && !hfi_send("\"start the core firmware\"", HFI_CORE_FW_START, core_start, 2)) ||
@@ -2506,14 +2782,16 @@ step_core_power(void)
 		return false;
 	}
 	if (adreno_is_a630()) {
-		uint32_t dcvs_ack = 0;
-
 		announce("ask the GMU to power the 3D core and keep it powered (A630 legacy OOB + SPTPRAC)");
 		get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
 		get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
 		put(&gmu, "boot_slumber_option", GMU_BOOT_SLUMBER_OPTION, 0);
-		put(&gmu, "gx_vote_idx", GMU_GX_VOTE_IDX, perf.gpu[vote[2]].vote & 0xff);
-		put(&gmu, "mx_vote_idx", GMU_MX_VOTE_IDX, (perf.gpu[vote[2]].vote >> 8) & 0xff);
+		/* Bring GX up at the slowest speed, as dipper's mi8gpu_level default (level 64) does:
+		 * a core powered straight at a high corner (level 320, 596 MHz) never answers on this
+		 * GMU -- the first register read after it hangs the bus. Once it answers, the DCVS
+		 * request after the reads moves it to the speed wanted. */
+		put(&gmu, "gx_vote_idx", GMU_GX_VOTE_IDX, perf.gpu[1].vote & 0xff);
+		put(&gmu, "mx_vote_idx", GMU_MX_VOTE_IDX, (perf.gpu[1].vote >> 8) & 0xff);
 		put(&gmu, "host2gmu_intr_set (boot_slumber)", GMU_HOST2GMU_INTR_SET, 1u << 22);
 		for (int i = 0; i < 5000 && !(granted & (1u << 30)); i++) {
 			sleep_us(100);
@@ -2532,20 +2810,6 @@ step_core_power(void)
 			printf("adreno: %u: SPTPRAC did not power on\n", step);
 			return false;
 		}
-		put(&gmu, "dcvs_ack_option", GMU_DCVS_ACK_OPTION, 0);
-		put(&gmu, "dcvs_perf_setting", GMU_DCVS_PERF_SETTING, (3u << 28) | vote[2]);
-		put(&gmu, "dcvs_bw_setting", GMU_DCVS_BW_SETTING, 0);
-		put(&gmu, "host2gmu_intr_set (dcvs)", GMU_HOST2GMU_INTR_SET, 1u << 23);
-		for (int i = 0; i < 5000 && !(dcvs_ack & GMU_CORE_GRANTED); i++) {
-			sleep_us(100);
-			dcvs_ack = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
-		}
-		put(&gmu, "gmu2host_intr_clr (dcvs)", GMU_GMU2HOST_INTR_CLR, GMU_CORE_GRANTED);
-		put(&gmu, "host2gmu_intr_set (dcvs clear)", GMU_HOST2GMU_INTR_SET, GMU_CORE_GRANTED);
-		get(&gmu, "dcvs_return", GMU_DCVS_RETURN);
-		get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
-		get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
-		get(&gmu, "rpmh_power_state", GMU_RPMH_POWER_STATE);
 	} else {
 		announce("ask the GMU to power the 3D core and keep it powered");
 		get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
@@ -2577,8 +2841,34 @@ step_core_power(void)
 	get(&gpu, "rbbm_status", RBBM_STATUS);
 	get(&gpu, "rbbm_int_0_status", RBBM_INT_0_STATUS);
 	get(&gpu, "rbbm_clock_cntl", RBBM_CLOCK_CNTL);
+	get(&gpu, "rbbm_clock_cntl3", RBBM_CLOCK_CNTL3);
+	get(&gpu, "rbbm_clock_hyst3", RBBM_CLOCK_HYST3);
 	get(&gpu, "cp_rb_base", CP_RB_BASE);
 	printf("adreno: %u: THE 3D CORE HAS POWER AND ANSWERS\n", step);
+	if (adreno_is_a630()) {
+		uint32_t dcvs_ack = 0;
+
+		/* Now that the core is up and answering at the boot speed, ask for the speed the
+		 * board (or adreno_speed) wants: bringing GX up directly at a high corner hangs it. */
+		announce("ask the GMU for the speed wanted (A630 legacy DCVS)");
+		put(&gmu, "dcvs_ack_option", GMU_DCVS_ACK_OPTION, 0);
+		put(&gmu, "dcvs_perf_setting", GMU_DCVS_PERF_SETTING, (3u << 28) | vote[2]);
+		put(&gmu, "dcvs_bw_setting", GMU_DCVS_BW_SETTING, 0xff);        /* invalid: the firmware chooses */
+		put(&gmu, "host2gmu_intr_set (dcvs)", GMU_HOST2GMU_INTR_SET, 1u << 23);
+		for (int i = 0; i < 5000 && !(dcvs_ack & GMU_CORE_GRANTED); i++) {
+			sleep_us(100);
+			dcvs_ack = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
+		}
+		put(&gmu, "gmu2host_intr_clr (dcvs)", GMU_GMU2HOST_INTR_CLR, GMU_CORE_GRANTED);
+		put(&gmu, "host2gmu_intr_set (dcvs clear)", GMU_HOST2GMU_INTR_SET, GMU_CORE_GRANTED);
+		get(&gmu, "dcvs_return", GMU_DCVS_RETURN);
+		get(&gmu, "sptprac_pwr_clk_status", GMU_SPTPRAC_PWR_CLK_STATUS);
+		get(&gpucc, "gx_gdscr", GPUCC_GX_GDSCR);
+		get(&gmu, "rpmh_power_state", GMU_RPMH_POWER_STATE);
+		if (!(dcvs_ack & GMU_CORE_GRANTED)) {
+			printf("adreno: %u: the GMU does not ack DCVS (%#x)\n", step, dcvs_ack);
+		}
+	}
 	return !space_faulted(&gmu_space);
 }
 
@@ -2598,7 +2888,8 @@ step_core_power(void)
 #define PTE_CORE                (PTE_GMU | PTE_UNPRIVILEGED)
 #define PTE_READ_ONLY           (1ull << 7)     /* Linux gives the core its microcode so (MSM_BO_GPU_READONLY) */
 #define CORE_RING_ADDRESS       0x01000000u
-#define CORE_RING_SIZE          0x8000u         /* Linux's; 8192 words */
+#define CORE_RING_SIZE          0x10000u        /* Linux's a6xx.rbm.ring_size, 16384 words = 8192 pairs (CP_RB_CNTL 13); */
+                                                /* the 8192 words before held 1020 draws of 32, a 100 KB submission's inside */
 #define CORE_SQE_ADDRESS        0x01100000u
 #define CORE_SCRATCH_ADDRESS    0x01200000u
 #define CORE_TARGET_ADDRESS     0x10000000u
@@ -2644,7 +2935,9 @@ step_core_power(void)
 #define RBBM_SECVID_TSB_TRUSTED_SIZE GPU_WORD(0xf802)
 #define RBBM_SECVID_TSB_CNTL    GPU_WORD(0xf803)
 #define RBBM_SECVID_TSB_ADDR_MODE_CNTL GPU_WORD(0xf810)
-#define CP_RB_CNTL_VALUE        (12u | 2u << 8 | 1u << 27)      /* 2^12 pairs of words; do not copy the read position to memory */
+/* 2^13 pairs of words: CORE_RING_SIZE's 0x10000 bytes are 0x4000 dwords = 0x2000 pairs (CP_RB_CNTL's 13); do not copy
+ * the read position to memory */
+#define CP_RB_CNTL_VALUE        (13u | 2u << 8 | 1u << 27)
 
 /* commands (Mesa's adreno_pm4.xml); a packet is a header word and so many more */
 #define CP_NOP                  0x10
@@ -2667,7 +2960,9 @@ step_core_power(void)
  * (adreno_blind=1) does not get that far.
  */
 #define SMMU_SCTLR_SERVE_AFTER_FAULT (1u << 8)
-static struct gpu_space core_space = { .name = "the 3D core", .context = 0, .control = SMMU_SCTLR_SERVE_AFTER_FAULT };
+static struct gpu_space core_space = {
+	.name = "the 3D core", .context = 0, .control = SMMU_SCTLR_SERVE_AFTER_FAULT
+};
 /* adreno_stream1=2: the second stream gets a context of its own with nothing in it, to see what it asks for */
 static struct gpu_space second_space = {
 	.name = "the 3D core's second stream", .context = 2, .control = SMMU_SCTLR_SERVE_AFTER_FAULT,
@@ -3428,7 +3723,8 @@ gpu_block_stop(void)
 		if (gcc_ours.memnoc) {
 			put(&gcc, "gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR, rd(gcc.base + GCC_GPU_MEMNOC_GFX_CBCR) & ~CBCR_ENABLE);
 		}
-		if (gcc_ours.pll_vote) {
+		/* (on an A630 the 300 MHz tap is Linux's to keep on always, as it is on the SM7325) */
+		if (gcc_ours.pll_vote && !adreno_is_a630()) {
 			put(&gcc, "pll votes", GCC_PLL_VOTE, rd(gcc.base + GCC_PLL_VOTE) & ~GCC_PLL_VOTE_GPU_DIV);
 		}
 		bzero(&gcc_ours, sizeof(gcc_ours));
@@ -3539,12 +3835,16 @@ static uint32_t gpu_timed_by[7];        /* ... how many of them under 0.1, 0.25,
 static uint32_t gpu_exact = 1;          /* boot-arg gpu_exact=0: the core does not wait to be idle before it notes the time */
 static uint32_t gpu_recover;            /* boot-arg gpu_recover=1: a core that has stopped answering is reset and given work again */
 static uint32_t gpu_recoveries;         /* ... and how many times that has been done in this run */
+static uint64_t gpu_reset_generation;   /* completed recoveries only, not failed attempts */
 uint32_t gpu_log;                       /* boot-arg gpu_log=1: a line for every submission and the time the core spent on it */
 extern void hakios_tl(const char *format, ...) __printflike(1, 2);
-static struct {
+struct gpu_address_range {
 	uint64_t start, size;
-} gpu_free[1024];                       /* the addresses not in use, in order */
+};
+static struct gpu_address_range gpu_free_inline[1024];
+static struct gpu_address_range *gpu_free = gpu_free_inline; /* only free addresses, in order */
 static unsigned gpu_free_count;
+static unsigned gpu_free_room = sizeof(gpu_free_inline) / sizeof(gpu_free_inline[0]);
 
 /*
  * ---- the 3D core's addresses, and who owns them -------------------------------------------
@@ -3555,8 +3855,11 @@ static unsigned gpu_free_count;
  * ring at 0x01000000, the microcode at 0x01100000, the scratch page at 0x01200000, the test's
  * target at 0x10000000 -- and those are constants and not allocations: there is one of each
  * for the whole run. From GPU_ADDRESSES_START up the addresses are handed out a buffer at a
- * time by hakios_gpu_address() out of gpu_free, which is this driver's whole allocator: a
- * list of what is not in use, lowest first, first fit, coalesced when given back.
+ * time by hakios_gpu_address(), which is this driver's whole allocator: a list of what is not
+ * in use, lowest first, first fit, coalesced when given back. An allocation is removed from
+ * its free run; it is never also left in the list as a live block. Buffers may be returned in
+ * any order. The list grows if fragmentation needs more than its initial 1024 holes; its size
+ * is not a limit on live buffers (beryllium has been seen with more than 5300 at once).
  *
  * That division of labour is Linux's msm, not an invention here. There the kernel picks an
  * address out of a drm_mm when a buffer is first asked about and keeps it in the object until
@@ -3599,14 +3902,14 @@ uint32_t gpu_va;                        /* boot-arg gpu_va: 0 as before, 1 descr
 static uint64_t gpu_va_used;            /* addresses handed out and not given back */
 static uint32_t gpu_va_live;            /* ... to how many buffers */
 static unsigned gpu_va_holes;           /* the most entries of gpu_free ever in use at once */
-static uint64_t gpu_va_lost;            /* given back, and gpu_free had no room to remember it */
+static uint64_t gpu_va_lost;            /* given back, but no memory to grow gpu_free to remember it */
 static uint32_t gpu_va_refused;         /* allocations that found no run long enough */
 
 /*
  * How many addresses a buffer of so many bytes takes. Both ends of the allocator use this, so
  * the guard is part of the allocation and not a hole left between two: a buffer given back
  * returns its guard with it and the free list coalesces exactly as it did without the arg.
- * A hole per live buffer would instead fill the 1024 entries and start losing addresses.
+ * A guard per live buffer would otherwise need a free-list entry of its own.
  */
 static uint64_t
 gpu_address_span(uint64_t size)
@@ -3697,13 +4000,15 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 		return true;
 	case 0x01:                              /* GPU_ID: none, the chip ID says it */
 	case 0x08:                              /* PP_PGTABLE */
-	case 0x09:                              /* FAULTS */
 	case 0x0a:                              /* SUSPENDS */
 	case 0x11:                              /* RAYTRACING */
 		*value = 0;
 		return true;
 	case 0x02:                              /* GMEM_SIZE */
 		*value = gpu_profile->gmem_bytes;
+		return true;
+	case 0x09:                              /* FAULTS: distinguish reset-abandoned work from executed work */
+		*value = gpu_reset_generation;
 		return true;
 	case 0x03:                              /* CHIP_ID, with the speed bin above it */
 		*value = GPU_CHIP_ID | (uint64_t)speed_bin << 32;
@@ -3743,6 +4048,28 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 	}
 }
 
+static bool
+gpu_free_grow(void)
+{
+	vm_offset_t memory = 0;
+	vm_size_t bytes;
+
+	if (gpu_free_room > UINT32_MAX / 2) {
+		return false;
+	}
+	bytes = round_page((vm_size_t)gpu_free_room * 2 * sizeof(gpu_free[0]));
+	if (kmem_alloc(kernel_map, &memory, bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return false;
+	}
+	memcpy((void *)memory, gpu_free, gpu_free_count * sizeof(gpu_free[0]));
+	if (gpu_free != gpu_free_inline) {
+		kmem_free(kernel_map, (vm_offset_t)gpu_free, round_page((vm_size_t)gpu_free_room * sizeof(gpu_free[0])));
+	}
+	gpu_free = (struct gpu_address_range *)memory;
+	gpu_free_room = (unsigned)(bytes / sizeof(gpu_free[0]));
+	return true;
+}
+
 /*
  * Addresses for a buffer of so many bytes; 0: none left. The address is the buffer's from here
  * until hakios_gpu_address_free(): nothing moves a live buffer, which is what userspace is
@@ -3760,19 +4087,21 @@ hakios_gpu_address(uint64_t size)
 		return 0;
 	}
 	size = gpu_address_span(size);
+	/* first fit over the runs, in order of address; from the whole range for the first */
 	for (unsigned i = 0; i < gpu_free_count; i++) {
-		if (gpu_free[i].size >= size) {
-			uint64_t address = gpu_free[i].start;
+		uint64_t address = gpu_free[i].start;
 
-			gpu_free[i].start += size;
-			gpu_free[i].size -= size;
-			if (gpu_free[i].size == 0) {
-				memmove(&gpu_free[i], &gpu_free[i + 1], (--gpu_free_count - i) * sizeof(gpu_free[0]));
-			}
-			gpu_va_used += size;
-			gpu_va_live++;
-			return address;
+		if (gpu_free[i].size < size) {
+			continue;
 		}
+		gpu_free[i].start += size;
+		gpu_free[i].size -= size;
+		if (gpu_free[i].size == 0) {
+			memmove(&gpu_free[i], &gpu_free[i + 1], (--gpu_free_count - i) * sizeof(gpu_free[0]));
+		}
+		gpu_va_used += size;
+		gpu_va_live++;
+		return address;
 	}
 	gpu_va_refused++;
 	return 0;
@@ -3783,10 +4112,18 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
 {
 	unsigned at;
 
+	if (size == 0 || size > GPU_ADDRESSES_SIZE || address < GPU_ADDRESSES_START ||
+	    (address & (GPU_ADDRESS_GRANULE - 1)) != 0) {
+		return;
+	}
 	size = gpu_address_span(size);
+	if (address > GPU_ADDRESSES_START + GPU_ADDRESSES_SIZE - size || size > gpu_va_used || gpu_va_live == 0) {
+		return;
+	}
+	/* a range that overlaps one that is free already was given back twice: leave the list as it is, instead of
+	 * merging it into nonsense */
 	for (at = 0; at < gpu_free_count && gpu_free[at].start < address; at++) {
 	}
-	/* a range that overlaps one that is free already was given back twice: leave the list as it is, instead of merging it into nonsense */
 	if ((at > 0 && gpu_free[at - 1].start + gpu_free[at - 1].size > address) ||
 	    (at < gpu_free_count && address + size > gpu_free[at].start)) {
 		printf("adreno: the addresses %#llx (%#llx bytes) are free already: not given back again\n", address, size);
@@ -3803,17 +4140,16 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
 	} else if (at < gpu_free_count && address + size == gpu_free[at].start) {
 		gpu_free[at].start = address;
 		gpu_free[at].size += size;
-	} else if (gpu_free_count < sizeof(gpu_free) / sizeof(gpu_free[0])) {
+	} else if (gpu_free_count < gpu_free_room || gpu_free_grow()) {
 		memmove(&gpu_free[at + 1], &gpu_free[at], (gpu_free_count++ - at) * sizeof(gpu_free[0]));
 		gpu_free[at].start = address;
 		gpu_free[at].size = size;
 	} else {
 		/*
-		 * These addresses are lost: there is no room to remember the hole, and handing
+		 * These addresses are lost: there is no memory to remember the hole, and handing
 		 * them out again without remembering would hand out somebody's live buffer. It
 		 * is counted rather than passed over in silence, because a program that makes
-		 * and frees buffers in an order that leaves 1024 holes loses address space
-		 * steadily and nothing else would say so.
+		 * and frees buffers under memory pressure can otherwise lose address space silently.
 		 */
 		gpu_va_lost += size;
 	}
@@ -3826,7 +4162,7 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
  * What the 3D core's address space holds, for whoever prints the GPU's numbers (gpu_va=1).
  * `largest` is the longest run of addresses still free -- what the biggest buffer that can
  * still be made is bounded by -- and `most` is the most holes there have ever been at once,
- * which is the distance to the one way this allocator fails: at 1024 it starts losing them.
+ * which describes fragmentation. A lost range means growing the list failed for lack of kernel memory.
  */
 void
 hakios_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes, unsigned *most, uint64_t *lost,
@@ -3869,6 +4205,7 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 	}
 	space_commit(&core_space);
 	if (!gpu_kept) {
+		space_reclaim(&core_space);
 		return true;            /* (the GPU given back: its SMMU context is off, and its registers not to be touched) */
 	}
 	wr(smmu.base + context + SMMU_CB_TLBIASID, core_space.context);
@@ -3882,6 +4219,7 @@ hakios_gpu_unmap(uint64_t address, uint64_t size)
 		    "stay its own\n", address, address + size);
 		return false;
 	}
+	space_reclaim(&core_space);
 	return true;
 }
 
@@ -4077,12 +4415,15 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	return gpu_fence;
 }
 
-/* where the command processor is in its two levels of command buffers (the GPU's addresses; 0: in none) */
+/* Raw last IB bases and remaining counts. A base with zero remaining words is
+ * historical register state, NOT an active IB or an execution cursor. */
 void
-hakios_gpu_ib(uint64_t ib[2])
+hakios_gpu_ib(uint64_t ib[2], uint32_t remaining[2])
 {
-	ib[0] = rd(gpu.base + CP_IB1_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE) : 0;
-	ib[1] = rd(gpu.base + CP_IB2_REM_SIZE) != 0 ? (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE) : 0;
+	remaining[0] = rd(gpu.base + CP_IB1_REM_SIZE);
+	remaining[1] = rd(gpu.base + CP_IB2_REM_SIZE);
+	ib[0] = (uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE);
+	ib[1] = (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE);
 }
 
 /* A submission does not come back: what the 3D core and its SMMU context say. */
@@ -4242,6 +4583,7 @@ hakios_gpu_recover(void)
 	*(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT) = gpu_fence;
 	to_memory(core_scratch.memory, 4096);
 	gpu_timed = gpu_fence;
+	gpu_reset_generation++;
 	printf("adreno: gpu: THE 3D CORE IS RECOVERED (%u time%s in this run); submissions up to %u are given up as done\n",
 	    gpu_recoveries, gpu_recoveries == 1 ? "" : "s", gpu_fence);
 	return true;

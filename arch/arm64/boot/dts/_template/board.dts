@@ -250,6 +250,39 @@
 		// default-speed = <4>;         // which of them to run at, counted from 1
 		// alt-model = "Adreno 643";    // qcom,gpu-models: another name for the parts with the speed bins
 		// alt-bins = <0xac 0xbe>;      // ... listed here
+		//
+		// An Adreno 630 (the SDM845's, chip-id 0x060300xx) keeps registers where the A660 family has none: its
+		// places in GCC and in the GPU clock controller, and the GPU's own SMMU. Give them from the phone's clock
+		// drivers (gcc-sdm845.c, gpucc-sdm845.c, its debugcc) and sdm845.dtsi's adreno_smmu; whatever is left out
+		// is read from the SM7325's places, where this chip's clock controller does not answer
+		// a630-pll-vote = <0x52004>;      // gcc_gpu_gpll0_div_clk_src: the 300 MHz tap the GPU clock controller
+		// a630-pll-vote-bit = <16>;       // divides (gcc-sdm845.c)
+		// a630-ddrss-gpu-axi-cbcr = <0x44038>; // gcc_ddrss_gpu_axi_clk
+		// a630-gcc-debug-mux = <0x62000>; // GCC's debug multiplexer, the frequency counter's input
+		// a630-gcc-debug-div = <0x62004>; // ... its divider
+		// a630-gcc-debug-cbcr = <0x62008>; // ... and its clock
+		// a630-smmu-size = <0x10000>;     // the GPU's own SMMU
+		// a630-gpucc-pll0-mode = <0x0000>;         // the GPU clock controller (gpucc@5090000 of the SDM845): ...
+		// a630-gpucc-pll1-mode = <0x0100>;
+		// a630-gpucc-cxo-aon-cbcr = <0x1004>;
+		// a630-gpucc-gx-sw-reset = <0x1008>;
+		// a630-gpucc-gx-gdscr = <0x100c>;
+		// a630-gpucc-gx-gmu-cbcr = <0x1064>;
+		// a630-gpucc-cx-gdscr = <0x106c>;
+		// a630-gpucc-ahb-cbcr = <0x1078>;
+		// a630-gpucc-cx-gmu-cbcr = <0x1098>;
+		// a630-gpucc-cxo-cbcr = <0x109c>;
+		// a630-gpucc-gmu-rcgr = <0x1120>;
+		// a630-gpucc-cb-cbcr = <0x1170>;
+		// a630-gpucc-hub-aon-cbcr = <0x1178>;
+		// a630-gpucc-hub-rcgr = <0x117c>;
+		// a630-gpucc-hub-cx-int-cbcr = <0x1204>;
+		// a630-gpucc-cx-hw-ctrl = <0x1540>;
+		// a630-gpucc-gx-domain-misc = <0x158c>;
+		// a630-gpucc-smmu-vote-cbcr = <0x5000>;    // ... and its debug mux, ...-debug-mux, ...-div and ...-cbcr
+		// a630-gpucc-debug-mux = <0x1568>;
+		// a630-gpucc-debug-div = <0x156c>;
+		// a630-gpucc-debug-cbcr = <0x1570>;
 	// };
 
 	// The Wi-Fi radio, for the driver's layer in the kernel (board/lx.c). Left out: a WCN6750, no pool.
@@ -267,6 +300,34 @@
 		// board-data = "bdwlan.elf";   // optional: the file of the radio's board data that the phone's Android loads
 		//                              // (vendor/firmware or the modem partition: bdwlan*, bd_*.elf); board.bin if not said
 		// regdb = "regdb_oem.bin";    // optional: its regulatory database, likewise; regdb.bin if not said
+	// };
+
+	// Passive WCN3990 SNOC policy: pair with soc.dtsi's wifi-snoc and all remoteproc-memory placements.
+	// NOT a feature, reservation or startup permission. The independent radio/audio readiness predicates
+	// stay false until ownership, allocator exclusions, power/clock, firmware, DMA/IRQs and teardown are audited.
+	// This does not reinterpret wifi.radio-model = 0 (WCN6750), and cannot coexist with wifi { }.
+	// wifi-snoc {
+		// supplies = "ldoa5", "ldoa7", "ldoa17", "ldoa25", "ldoa23"; // five distinct RPMh names: cx-mx, xo, rfa, ch0, ch1
+		// supply-min-uv = <800000 1800000 1304000 3300000 3300000>; // exact microvolts; no rounding to mV
+		// supply-max-uv = <800000 1800000 1304000 3312000 3312000>; // inclusive upper bounds, same order
+		// calibration-variant = "vendor_board"; // ath10k board-data variant from this board's reference tree
+		// host-cap-policy = "skip";    // "standard", "skip" or "8bit"; do not infer from model or another board
+	// };
+
+	// Passive remoteproc placements from the board's reserved-memory tree, not allocator exclusions or
+	// secure ownership. All five nonzero page-aligned ranges must be disjoint, without 64-bit wrap.
+	// The illustrative numbers below are not defaults for other boards. No mapping/loading is performed.
+	// remoteproc-memory {
+		// wlan-msa = <0x8e300000>;      // WLAN firmware's shared MSA region
+		// wlan-msa-size = <0x100000>;
+		// rmtfs = <0xf6301000>;         // modem remote filesystem region
+		// rmtfs-size = <0x200000>;
+		// adsp = <0x8c500000>;          // audio DSP firmware region
+		// adsp-size = <0x1e00000>;
+		// mpss = <0x8e400000>;          // modem firmware region
+		// mpss-size = <0x7800000>;
+		// mba = <0x96900000>;           // modem boot authenticator region
+		// mba-size = <0x200000>;
 	// };
 
 	// What Darwin's interface is told of the screen (components/statusbar/inject_statusbar.c). Only for a phone whose

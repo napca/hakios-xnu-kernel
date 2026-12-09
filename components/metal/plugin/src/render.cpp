@@ -3154,7 +3154,7 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
     // (the program the draw before had, in this stream: its invalidate and preloads left out -- programPart)
     static thread_local std::vector<uint32_t> program;
     programPart(w, &program);
-    const bool sameProgram = !program.empty() && program == regs.program;
+    bool sameProgram = !program.empty() && program == regs.program;
     to.packet(pm4::kNop, nullptr, 0);
     for (size_t i = 0; i < w.size();) {
         pm4::Header h = render::ownHeader(w[i]);
@@ -3175,12 +3175,15 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
         } else {
             switch (h.opcode) {
             case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:
-            case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_DRAW_INDIRECT_MULTI: case CP_WAIT_REG_MEM:
+            case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_WAIT_REG_MEM:
             case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM:
             case pm4::kMemcpy: case pm4::kWaitMemWrites: case pm4::kWaitForMe:
                 break;
             default:
+                // CP_DRAW_INDIRECT_MULTI also belongs here: it overwrites VFD_INDEX_OFFSET and
+                // VFD_INSTANCE_START_OFFSET from runtime arguments, outside the type-4 shadow.
                 regs.clear();   // (CP_SET_DRAW_STATE and the like: what the registers hold is no longer known here)
+                sameProgram = false; // later invalidates/preloads cannot rely on the program from before this packet
                 forgot = true;
                 break;
             }
