@@ -2870,8 +2870,8 @@ static NSData *rw_function_air(id function);
 
 		memset(&si, 0, sizeof(si));
 		for (unsigned i = 0; i < 31; i++) {
-			MTLAttributeDescriptor *a = [[sid attributes] objectAtIndexedSubscript:i];
-			MTLBufferLayoutDescriptor *l = [[sid layouts] objectAtIndexedSubscript:i];
+			MTLAttributeDescriptor *a = (MTLAttributeDescriptor *)[[sid attributes] objectAtIndexedSubscript:i];
+			MTLBufferLayoutDescriptor *l = (MTLBufferLayoutDescriptor *)[[sid layouts] objectAtIndexedSubscript:i];
 
 			si.attribute[i].format = (unsigned)[a format];
 			si.attribute[i].offset = (unsigned)[a offset];

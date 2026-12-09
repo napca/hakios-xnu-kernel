@@ -997,11 +997,18 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 /* ---- PMI8998 SPMI haptics (0x3c0, type 0x15 subtype 0x9, beryllium) --------------------------------- */
 
 #define HAP_REG_EN_CTL1         0x46u
-#define HAP_REG_EN_CTL2         0x4cu
-#define HAP_REG_SEL             0x53u
-#define HAP_REG_VMAX_CFG        0x54u
-#define HAP_REG_ILIM_CFG        0x58u
-#define HAP_REG_PLAY            0x62u
+#define HAP_REG_EN_CTL2         0x48u
+#define HAP_REG_CFG1            0x4cu
+#define HAP_REG_CFG2            0x4du
+#define HAP_REG_SEL             0x4eu
+#define HAP_REG_LRA_AUTO_RES    0x4fu
+#define HAP_REG_VMAX_CFG        0x51u
+#define HAP_REG_ILIM_CFG        0x52u
+#define HAP_REG_SC_DEB          0x53u
+#define HAP_REG_RATE_CFG1       0x54u
+#define HAP_REG_RATE_CFG2       0x55u
+#define HAP_REG_BRAKE           0x5cu
+#define HAP_REG_PLAY            0x70u
 
 static vm_offset_t spmi_hap_write;
 static bool spmi_hap_broken;
@@ -1097,11 +1104,18 @@ spmi_haptic_thread(__unused void *parameter, __unused wait_result_t wr)
 	}
 	say("haptic: spmi: PMI8998 haptics %#x ch %u ready (level %u)\n", peripheral, chan, level);
 	if (level >= 3) {
-		/* 2812 mV (qcom,vmax-mv on beryllium) -> 2812 / 116 = 0x18; 800 mA ilim -> 0x01; direct mode */
-		if (!spmi_hap_put(HAP_REG_SEL, 0x00u) ||
-		    !spmi_hap_put(HAP_REG_VMAX_CFG, 0x18u) ||
+		/* beryllium: LRA, 2812 mV (24 << 1 = 0x30), 800 mA ilim (0x01), 4878 us rate (975 = 0x3cf), direct mode */
+		if (!spmi_hap_put(HAP_REG_CFG1, 0x00u) ||
+		    !spmi_hap_put(HAP_REG_LRA_AUTO_RES, 0x47u) ||
+		    !spmi_hap_put(HAP_REG_SEL, 0x00u) ||
+		    !spmi_hap_put(HAP_REG_VMAX_CFG, 24u << 1) ||
 		    !spmi_hap_put(HAP_REG_ILIM_CFG, 0x01u) ||
-		    !spmi_hap_put(HAP_REG_EN_CTL2, 0x01u)) goto done;
+		    !spmi_hap_put(HAP_REG_SC_DEB, 0x01u) ||
+		    !spmi_hap_put(HAP_REG_CFG2, 0x00u) ||
+		    !spmi_hap_put(HAP_REG_RATE_CFG1, 975u & 0xffu) ||
+		    !spmi_hap_put(HAP_REG_RATE_CFG2, 975u >> 8) ||
+		    !spmi_hap_put(HAP_REG_EN_CTL2, 0x01u) ||
+		    !spmi_hap_put(HAP_REG_BRAKE, 0xffu)) goto done;
 	}
 	if (level >= 4) {
 		spmi_hap_tap(80);

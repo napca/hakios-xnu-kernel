@@ -1,0 +1,10 @@
+--- a/src/freedreno/common/freedreno_common.h
++++ b/src/freedreno/common/freedreno_common.h
+@@ -11,6 +11,7 @@
+ #ifdef __cplusplus
+ 
+ #include <tuple>
++#include <type_traits>
+ 
+ #define __FD_GPU_GENS A6XX, A7XX
+ #define FD_GENX(FUNC_NAME)                                                   \

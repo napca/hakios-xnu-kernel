@@ -305,7 +305,7 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 		$DYN -o obj/vol_ls src/vol_ls.c
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o obj/snap_test src/snap_test.c
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework CoreText -o obj/font_test src/font_test.c
-		$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -o obj/net_test src/net_test.m
+		$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o obj/net_test src/net_test.m
 		# (the account database answers only a client with the entitlements its own daemons hold: ../../components/apple-id/first-generation/store_test.m)
 		$DYN -fobjc-arc -framework Foundation -framework Accounts -o obj/store_test ../../components/apple-id/first-generation/store_test.m &&
 			{ ${LDID:-ldid} -S../../components/apple-id/first-generation/store_test.entitlements obj/store_test 2>/dev/null ||
@@ -331,7 +331,7 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 			-Wl,-U,_IOMobileFramebufferSwapBegin -Wl,-U,_IOMobileFramebufferSwapEnd -Wl,-U,_IOMobileFramebufferSwapSetLayer \
 			-Wl,-U,_IOMobileFramebufferSwapSetEventWait -Wl,-U,_IOMobileFramebufferSwapSetEventSignal \
 			-o obj/libhakios26.dylib src/inject26.c &&   # (the framework's five calls: dyld finds them in backboardd, which has it)
-			/usr/bin/codesign -f -s - obj/libhakios26.dylib   # Darwin 26's dyld: "missing code signature" otherwise
+			{ [ -x /usr/bin/codesign ] && /usr/bin/codesign -f -s - obj/libhakios26.dylib || ${LDID:-ldid} -S obj/libhakios26.dylib 2>/dev/null || true; }   # Darwin 26's dyld: "missing code signature" otherwise
 		# ... the tweak loader of the package manager's prefix (../../components/tweaks/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
 		$DYN -dynamiclib -install_name /hakios/lib/libhakios-tweaks.dylib -framework CoreFoundation -lobjc \
@@ -376,10 +376,12 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 			# contract warns about, and nothing in it said so. Silence is what made it expensive:
 			# the library is stripped, so the driver found the symbols it wanted and read a stride
 			# where a pixel format was.
-			[ "$(cat $M/built-from-air 2>/dev/null)" = "$(cat ../../components/metal/tools/mesa/air/* | sha256sum)" ] || {
-				echo "build.sh: ../../components/metal/tools/mesa/air/ has changed since libhakios-air.dylib was built"
-				AIR=1 ../../components/metal/tools/mk-mesa.sh
-			}
+			if [ "${AIR:-1}" = 1 ]; then
+				[ "$(cat $M/built-from-air 2>/dev/null)" = "$(cat ../../components/metal/tools/mesa/air/* | sha256sum)" ] || {
+					echo "build.sh: ../../components/metal/tools/mesa/air/ has changed since libhakios-air.dylib was built"
+					AIR=1 ../../components/metal/tools/mk-mesa.sh
+				}
+			fi
 			./mkeagl.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/eagl.c > obj/eagl_gen.h
 			$DYN -dynamiclib -install_name /hakios/lib/libhakios-gl.dylib -Iobj -framework CoreFoundation \
 				-framework IOKit -framework IOSurface -lobjc $M/libOSMesa.8.dylib -o obj/libhakios-gl.dylib \
@@ -574,7 +576,7 @@ PY
 	# the data migration is marked done for the build in the image, not for Darwin 16.5's: with another
 	# LastSystemVersion Darwin 26 runs every migration plugin at boot, and SpringBoard waits for them
 	# (BKSSystemShellService ... waitForDataMigration); Darwin 26 also reads it as com.apple.DataMigration
-	build=$(python3 -c "import plistlib; print(plistlib.load(open('$DARWIN_FW/BuildManifest.plist','rb'))['ProductBuildVersion'])" 2>/dev/null)
+	build=$(python3 -c "import plistlib; print(plistlib.load(open('$DARWIN_FW/BuildManifest.plist','rb'))['ProductBuildVersion'])" 2>/dev/null || true)
 	if [ -n "$build" ]; then
 		p=root/var/mobile/Library/Preferences
 		sed -i -e "s/20F66/$build/g" $p/com.apple.migration.plist
@@ -869,7 +871,12 @@ if [ -f $DARWIN_FW/system.manifest ] && [ -f $CACHE/dyld_shared_cache_$ARCH ] &&
 		rm -f "$SYSROOT_DIR/.clone-complete"
 	else
 		rm -rf "$SYSROOT_DIR"
-		/bin/cp -cR $DARWIN_FW/rootfs "$SYSROOT_DIR"
+		if [ "$(uname)" = Darwin ]; then
+			/bin/cp -cR $DARWIN_FW/rootfs "$SYSROOT_DIR"
+		else
+			mkdir -p "$(dirname "$SYSROOT_DIR")"
+			cp -a --reflink=auto $DARWIN_FW/rootfs "$SYSROOT_DIR"
+		fi
 	fi
 	ln -s "$SYSROOT_DIR" sysroot
 	# launchd must load our choice of jobs, not all 500 that Darwin has

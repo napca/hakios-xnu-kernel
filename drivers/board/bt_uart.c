@@ -484,6 +484,9 @@ receive_byte(uint8_t *byte, uint64_t deadline)
 			wr(SE(0x648), irq);
 			if (irq & S_ERRORS) {
 				hakios_say("bt-uart: RX error %#x\n", irq);
+				if (!W->enable_ppid) {
+					continue;
+				}
 				return false;
 			}
 		}
@@ -653,7 +656,7 @@ static bool
 wait_event(bool version)
 {
 	uint8_t event[258];
-	uint64_t deadline = now_us() + 500000;
+	uint64_t deadline = now_us() + 2000000;
 	static const uint8_t reset[] = { 4, 0x0e, 4, 1, 3, 0x0c, 0 };
 
 	/* A peer flooding unrelated events cannot extend the deadline or the event budget. */
@@ -670,7 +673,7 @@ wait_event(bool version)
 			return true;
 		}
 	}
-	hakios_say("bt-uart: %s response timed out (500 ms/event budget)\n", version ? "getver" : "reset");
+	hakios_say("bt-uart: %s response timed out (2000 ms/event budget)\n", version ? "getver" : "reset");
 	return false;
 }
 
@@ -1007,7 +1010,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				wr(SE(0x4c), (div_115200 << 4) | 1);
 				hakios_say("bt-uart: WCN3990 power-on pulse 0xfc\n");
 				(void)transmit(&pulse, 1);
-				sleep_ms(100);
+				sleep_ms(150);
 				/* Flush any 0x00 break byte generated on RX when WCN3990 powers on its UART TX line. */
 				uart_stop_rx();
 				wr(SE(0x630), START);

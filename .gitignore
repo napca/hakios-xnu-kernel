@@ -51,3 +51,12 @@ qemu-kernel.log
 
 # the board lock bench takes for a run (BOARD.lock at the top)
 /*.lock
+
+# userland and metal generated build outputs
+/userland/xnu-deps/
+/userland/apfs-work/
+/userland/userland/obj/
+/userland/userland/root/
+/userland/userland/hello
+/userland/userland/*.apfs*
+/components/metal/src/rw_null_air.h
