@@ -360,9 +360,9 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x24), 0x7f);
 	wr(SE(0x20), 1);
 	wr(SE(0x258), rd(SE(0x258)) & ~1u);
-	wr(SE(0x810), rx_depth - 3);
+	wr(SE(0x810), !W->enable_ppid ? 2 : (rx_depth - 3));
 	wr(SE(0x814), rx_depth - 2);
-	wr(SE(0x80c), 0);                 /* TX watermark */
+	wr(SE(0x80c), !W->enable_ppid ? 2 : 0); /* TX watermark */
 	wr(SE(0xe1c), 0xf);
 	wr(SE(0x614), 0x7fc0007f);
 	wr(SE(0x644), 0x7fc0007f);
@@ -981,7 +981,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 	/* The engine's oversampling (16 from QUP 2.5, 32 before) and the controller's CTS are what the first
 	 * answer depends on; each way is tried in turn, the engine's own loopback first. */
 	{
-		static const struct { unsigned sampling; bool flow; } ways[] = { { 16, true }, { 16, false }, { 32, true }, { 32, false } };
+		static const struct { unsigned sampling; bool flow; } ways[] = { { 32, true }, { 32, false }, { 16, true }, { 16, false } };
 		bool answered = false;
 
 		hakios_say("bt-uart: QUP HW version %#x\n", rd(wrapper + 4));
@@ -1000,6 +1000,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				unsigned div_2400 = 7372800 / (2400 * ways[w].sampling);
 				unsigned div_115200 = 7372800 / (115200 * ways[w].sampling);
 
+				uart_stop_rx();
 				wr(SE(0x25c), 2);
 				wr(SE(0x48), (div_2400 << 4) | 1);
 				wr(SE(0x4c), (div_2400 << 4) | 1);

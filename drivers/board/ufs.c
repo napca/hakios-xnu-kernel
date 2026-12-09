@@ -2548,8 +2548,8 @@ ufs_oops_thread(__unused void *parameter, __unused wait_result_t result)
 	bool saved_early1 = false, saved_early2 = false, saved_early3 = false;
 
 	for (;;) {
-		delay_for_interval(5000, NSEC_PER_MSEC);
-		ticks += 5;
+		delay_for_interval(ticks < 10 ? 1000 : 5000, NSEC_PER_MSEC);
+		ticks += (ticks < 10 ? 1 : 5);
 		if (!ufs_native_on || ufs_closing || msgbufp == NULL || msgbufp->msg_magic != MSG_MAGIC ||
 		    msgbufp->msg_bufc == NULL || msgbufp->msg_size <= 0) {
 			continue;
