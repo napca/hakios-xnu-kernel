@@ -80,6 +80,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	uint64_t map_size, map_key, desc_size;
 	uint32_t desc_ver;
 	struct payload_info pi;
+	oops_final_requested = oops_final_candidates = 0;
+	oops_final_bio = NULL;
 
 	if (cores_left_on) {
 		print("a core of the last kernel is still running: no kernel is started over it (restart the phone: ./bench fresh)\n");
@@ -88,6 +90,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (!parse_payload(&pi, 1) || pi.kernel == NULL) {
 		print("no kernel in payload\n");
 		return 0;
+	}
+	oops_final_token = 0xcbf29ce484222325ULL;
+	for (const char *c = pi.cmdline; *c; c++) {
+		oops_final_token = (oops_final_token ^ (uint8_t)*c) * 0x100000001b3ULL;
 	}
 	if (!have_checkpoint) {
 		checkpoint = pi.checkpoint;
@@ -160,6 +166,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			rd1_pa = res_pa;
 			rd1_size = res_size;
 		}
+	} else if (pi.ramdisk1_size != 0 && rd_size != 0) {
+		rd1_pa = rd_pa + rd_size;
+		rd1_size = (pi.ramdisk1_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 	}
 	/* everything up to topOfKernelData is the kernel's static region: it must cover both images */
 	uint64_t dt_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
@@ -192,7 +201,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("ramdisk at pa %x size %x\n", rd_pa, rd_size);
 	}
 	if (rd1_size != 0) {
-		print("resident image at pa %x size %x: it is the root (md0), the payload ramdisk is md1\n", rd1_pa, rd1_size);
+		if (resident_rd_size != 0) {
+			print("resident image at pa %x size %x: it is the root (md0), the payload ramdisk is md1\n", rd1_pa, rd1_size);
+		} else {
+			memset((void *)rd1_pa, 0, rd1_size);
+			memcpy((void *)rd1_pa, pi.ramdisk1, pi.ramdisk1_size);
+			print("ramdisk1 at pa %x size %x (md1)\n", rd1_pa, rd1_size);
+		}
 	}
 
 	/* "bootcpu=N" among the kernel's arguments: run it on core N (see run_on_other_cpu) */
@@ -212,6 +227,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_probe_requested = 0;      /* (ufs_probe=, ufs_native=: as asked for this run, not the one before) */
 	hc_requested = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
+		oops_final_requested |= starts_with(c, "loader_oops_final=1") &&
+		    (c == pi.cmdline || c[-1] == ' ') && (c[19] == 0 || c[19] == ' ');
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
 			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
 		}
@@ -243,6 +260,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (ufs_requested >= 2) {
 		block_start();
 	}
+	if (oops_final_requested) {
+		if (!hc_known) hc_init();
+		oops_final_prepare();
+	}
 	if (checkpoint == CHECKPOINT_SELFTEST) {
 		kernel_mpidr = this_mpidr;
 	}
@@ -250,12 +271,16 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* where the kernel will show its signs of life, and how long it has said it will run */
 	const struct kernel_live *kernel_live = NULL;
 	uint64_t kernel_budget = 0;
-	for (uint64_t *q = (uint64_t *)kern_lo; q < (uint64_t *)kern_hi; q++) {
+	for (uint64_t *q = (uint64_t *)kern_lo; q < (uint64_t *)kern_hi &&
+	    (uint64_t)kern_hi - (uint64_t)(uintptr_t)q >= sizeof(struct kernel_live); q++) {
 		if (*q == KERNEL_LIVE_MAGIC) {
 			kernel_live = (const struct kernel_live *)q;
 			break;
 		}
 	}
+	/* Both same-core and secondary-core entry use this software-only offer.
+	 * It must precede the final kernel-window cache clean/invalidate. */
+	usb_offer_to_kernel(kernel_live);
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "loader_return_after=")) {
 			for (c += 20; *c >= '0' && *c <= '9'; c++) {
@@ -487,9 +512,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * The iPhone's screen (identity.h, from its /product): what MobileGestalt answers "main screen scale" from,
 	 * and the size the kernel's display reports (MiniIOMobileFramebuffer), whatever the panel really is
 	 */
-	dt_prop_u32(&w, "display-scale", id.scale);
 	{
-		uint32_t size[2] = { id.width, id.height };
+		uint32_t w_px = SCREEN.width ? SCREEN.width : id.width;
+		uint32_t h_px = SCREEN.height ? SCREEN.height : id.height;
+		uint32_t scale = SCREEN.width ? (SCREEN.width >= 1080 ? 3 : 2) : id.scale;
+		uint32_t size[2] = { w_px, h_px };
+
+		dt_prop_u32(&w, "display-scale", scale);
 		dt_prop(&w, "display-size", size, sizeof(size));
 	}
 	dt_prop_u32(&w, "display-rotation", 0);
@@ -567,11 +596,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * small one is the second disk.
 	 */
 	if (rd_size != 0 || rd1_size != 0) {
-		uint64_t first[2] = { rd1_size != 0 ? rd1_pa : rd_pa, rd1_size != 0 ? rd1_size : rd_size };
+		int swap = (rd1_size != 0 && resident_rd_size != 0);
+		uint64_t first[2] = { swap ? rd1_pa : rd_pa, swap ? rd1_size : rd_size };
 		dt_prop(&w, "RAMDisk", first, sizeof(first));
 	}
 	if (rd_size != 0 && rd1_size != 0) {
-		uint64_t second[2] = { rd_pa, rd_size };
+		int swap = (resident_rd_size != 0);
+		uint64_t second[2] = { swap ? rd_pa : rd1_pa, swap ? rd_size : rd1_size };
 		dt_prop(&w, "RAMDisk1", second, sizeof(second));
 	}
 	dt_end(&w);
@@ -730,6 +761,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
 	if (plat->gic_redist_stride != 0) {
 		dt_prop_u64(&w, "redistributor-stride", plat->gic_redist_stride);
+	}
+	if (plat->vtimer_intid != 0) {
+		dt_prop_u32(&w, "vtimer-intid", plat->vtimer_intid);
 	}
 	dt_end(&w);
 	if (plat->uart != 0) {
@@ -930,5 +964,6 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 #undef KERNEL_WORDS
 #undef IN_RAM
 	write_logs(klog, klog_len);
+	oops_final_save(reason, loader_ctx[CTX_ESR]);
 	return 1;
 }

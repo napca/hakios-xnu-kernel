@@ -25,14 +25,19 @@ void ufshc_set_luns(uint32_t mask);
 int ufshc_switch_in(bool prove);
 int ufshc_switch_out(const char *why);
 bool ufshc_list_in(void);
+/* Read-only geometry, ordinary LUNs only; no assumption about the returned logical block size. */
+int ufshc_capacity(uint8_t lun, uint64_t *blocks, uint32_t *block_size);
 int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
 /* the same, the waiter looking at its request for SPIN_US before it sleeps (0: as ufshc_read) */
 int ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, uint32_t spin_us);
-/* writes: only into the one window set for the run (hakios_ufshc.c, "Writes") */
+/* One data window and an independent, record-limited oops grant. */
 int ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end);
+bool ufshc_allow_oops_write(uint8_t lun, uint64_t start_lba, uint64_t blocks);
 bool ufshc_can_write(void);
 int ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len);
 int ufshc_flush(uint8_t lun);
+/* Panic-only: polled, no locks/allocations; fixed records at 4/5 MiB of the oops window. */
+int ufshc_panic_oops(const uint8_t *src, uint32_t len, bool final);
 void ufshc_report(const char *when);
 void hakios_ufs_quiesce(void);
 

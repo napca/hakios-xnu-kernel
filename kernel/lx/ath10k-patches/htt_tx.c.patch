@@ -1,0 +1,192 @@
+--- a/htt_tx.c
++++ b/htt_tx.c
+@@ -15,1 +15,2 @@
+-#include "debug.h"
++#include "debug.h"
++#include <lx_htt_dma.h>
+@@ -92,3 +93,2 @@ static void __ath10k_htt_tx_txq_sync(struct ath10k *ar)
+-	u32 seq;
+-	size_t size;
+-
++	u32 seq;
++
+@@ -105,1 +105,4 @@
+-	ar->htt.tx_q_state.vaddr->seq = cpu_to_le32(seq);
++	/* Publish the coherent counts and bitmap before the commit word. */
++	dma_wmb();
++	ar->htt.tx_q_state.vaddr->seq = cpu_to_le32(seq);
++	dma_wmb();
+@@ -109,7 +112,1 @@
+-
+-	size = sizeof(*ar->htt.tx_q_state.vaddr);
+-	dma_sync_single_for_device(ar->dev,
+-				   ar->htt.tx_q_state.paddr,
+-				   size,
+-				   DMA_TO_DEVICE);
+ }
+@@ -378,3 +375,2 @@
+-	if (!test_bit(ATH10K_FW_FEATURE_PEER_FLOW_CONTROL,
+-		      ar->running_fw->fw_file.fw_features))
++	if (!htt->tx_q_state.vaddr)
+ 		return;
+@@ -384,3 +380,6 @@
+-	dma_unmap_single(ar->dev, htt->tx_q_state.paddr, size, DMA_TO_DEVICE);
+-	kfree(htt->tx_q_state.vaddr);
++	dma_free_coherent(ar->dev, size, htt->tx_q_state.vaddr,
++			  htt->tx_q_state.paddr);
++	htt->tx_q_state.enabled = false;
++	htt->tx_q_state.vaddr = NULL;
++	htt->tx_q_state.paddr = 0;
+ }
+@@ -391,2 +390,1 @@ static int ath10k_htt_tx_alloc_txq(struct ath10k_htt *htt)
+-	size_t size;
+-	int ret;
++	size_t size;
+@@ -402,4 +400,6 @@
+ 	size = sizeof(*htt->tx_q_state.vaddr);
+-	htt->tx_q_state.vaddr = kzalloc(size, GFP_KERNEL);
++	htt->tx_q_state.vaddr = dma_alloc_coherent(ar->dev, size,
++						   &htt->tx_q_state.paddr,
++						   GFP_KERNEL);
+ 	if (!htt->tx_q_state.vaddr)
+ 		return -ENOMEM;
+@@ -407,8 +407,6 @@
+-	htt->tx_q_state.paddr = dma_map_single(ar->dev, htt->tx_q_state.vaddr,
+-					       size, DMA_TO_DEVICE);
+-	ret = dma_mapping_error(ar->dev, htt->tx_q_state.paddr);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to dma map tx_q_state: %d\n", ret);
+-		kfree(htt->tx_q_state.vaddr);
+-		return -EIO;
++	/* Both fragment bank formats use a 32-bit q_state.paddr. */
++	if (htt->tx_q_state.paddr > DMA_BIT_MASK(32) - (size - 1)) {
++		ath10k_htt_tx_free_txq(htt);
++		return -ERANGE;
+ 	}
++	dma_wmb();
+@@ -1192,2 +1190,7 @@ int ath10k_htt_mgmt_tx(struct ath10k_htt *htt, struct sk_buff *msdu)
+-	const u8 *peer_addr;
+-	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)msdu->data;
++	const u8 *peer_addr;
++	unsigned int mic_len;
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)msdu->data;
++
++	if (skb_is_nonlinear(msdu) ||
++	    msdu->len < offsetof(struct ieee80211_hdr, addr1) + sizeof(hdr->addr1))
++		return -EINVAL;
+@@ -1208,11 +1211,14 @@
+ 		peer_addr = hdr->addr1;
+-		if (is_multicast_ether_addr(peer_addr)) {
+-			skb_put(msdu, sizeof(struct ieee80211_mmie_16));
+-		} else {
+-			if (skb_cb->ucast_cipher == WLAN_CIPHER_SUITE_GCMP ||
+-			    skb_cb->ucast_cipher == WLAN_CIPHER_SUITE_GCMP_256)
+-				skb_put(msdu, IEEE80211_GCMP_MIC_LEN);
+-			else
+-				skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
++		if (is_multicast_ether_addr(peer_addr))
++			mic_len = sizeof(struct ieee80211_mmie_16);
++		else if (skb_cb->ucast_cipher == WLAN_CIPHER_SUITE_GCMP ||
++			 skb_cb->ucast_cipher == WLAN_CIPHER_SUITE_GCMP_256)
++			mic_len = IEEE80211_GCMP_MIC_LEN;
++		else
++			mic_len = IEEE80211_CCMP_MIC_LEN;
++		if (skb_tailroom(msdu) < mic_len) {
++			res = -EINVAL;
++			goto err_free_msdu_id;
+ 		}
++		skb_put_zero(msdu, mic_len);
+ 	}
+@@ -1226,7 +1232,4 @@
+-	skb_cb->paddr = dma_map_single(dev, msdu->data, msdu->len,
+-				       DMA_TO_DEVICE);
+-	res = dma_mapping_error(dev, skb_cb->paddr);
+-	if (res) {
+-		res = -EIO;
++	/* Legacy HTT management commands carry only a 32-bit address. */
++	res = lx_htt_map_tx(dev, msdu, 0, DMA_BIT_MASK(32));
++	if (res)
+ 		goto err_free_txdesc;
+-	}
+@@ -1254,2 +1257,2 @@
+-		dma_unmap_single(dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);
++		lx_htt_unmap_tx(dev, msdu);
+ err_free_txdesc:
+@@ -1398,1 +1401,1 @@ static int ath10k_htt_tx_32(struct ath10k_htt *htt,
+-	u8 tid = ath10k_htt_tx_get_tid(msdu, is_eth);
++	u8 tid;
+@@ -1409,1 +1412,4 @@
+-	res = ath10k_htt_tx_alloc_msdu_id(htt, msdu);
++	if (!lx_htt_valid_frame(msdu, txmode))
++		return -EINVAL;
++	tid = ath10k_htt_tx_get_tid(msdu, is_eth);
++	res = ath10k_htt_tx_alloc_msdu_id(htt, msdu);
+@@ -1422,22 +1428,3 @@ static int ath10k_htt_tx_32(struct ath10k_htt *htt,
+-	if (!is_eth) {
+-		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)msdu->data;
+-
+-		if ((ieee80211_is_action(hdr->frame_control) ||
+-		     ieee80211_is_deauth(hdr->frame_control) ||
+-		     ieee80211_is_disassoc(hdr->frame_control)) &&
+-		     ieee80211_has_protected(hdr->frame_control)) {
+-			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+-		} else if (!(skb_cb->flags & ATH10K_SKB_F_NO_HWCRYPT) &&
+-			   txmode == ATH10K_HW_TXRX_RAW &&
+-			   ieee80211_has_protected(hdr->frame_control)) {
+-			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+-		}
+-	}
+-
+-	skb_cb->paddr = dma_map_single(dev, msdu->data, msdu->len,
+-				       DMA_TO_DEVICE);
+-	res = dma_mapping_error(dev, skb_cb->paddr);
+-	if (res) {
+-		res = -EIO;
++	res = lx_htt_map_frame(dev, msdu, txmode, prefetch_len, DMA_BIT_MASK(32));
++	if (res)
+ 		goto err_free_msdu_id;
+-	}
+@@ -1580,3 +1567,3 @@
+ err_unmap_msdu:
+-	dma_unmap_single(dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);
++	lx_htt_unmap_tx(dev, msdu);
+ err_free_msdu_id:
+@@ -1603,1 +1590,1 @@ static int ath10k_htt_tx_64(struct ath10k_htt *htt,
+-	u8 tid = ath10k_htt_tx_get_tid(msdu, is_eth);
++	u8 tid;
+@@ -1614,1 +1601,4 @@
+-	res = ath10k_htt_tx_alloc_msdu_id(htt, msdu);
++	if (!lx_htt_valid_frame(msdu, txmode))
++		return -EINVAL;
++	tid = ath10k_htt_tx_get_tid(msdu, is_eth);
++	res = ath10k_htt_tx_alloc_msdu_id(htt, msdu);
+@@ -1627,22 +1617,3 @@ static int ath10k_htt_tx_64(struct ath10k_htt *htt,
+-	if (!is_eth) {
+-		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)msdu->data;
+-
+-		if ((ieee80211_is_action(hdr->frame_control) ||
+-		     ieee80211_is_deauth(hdr->frame_control) ||
+-		     ieee80211_is_disassoc(hdr->frame_control)) &&
+-		     ieee80211_has_protected(hdr->frame_control)) {
+-			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+-		} else if (!(skb_cb->flags & ATH10K_SKB_F_NO_HWCRYPT) &&
+-			   txmode == ATH10K_HW_TXRX_RAW &&
+-			   ieee80211_has_protected(hdr->frame_control)) {
+-			skb_put(msdu, IEEE80211_CCMP_MIC_LEN);
+-		}
+-	}
+-
+-	skb_cb->paddr = dma_map_single(dev, msdu->data, msdu->len,
+-				       DMA_TO_DEVICE);
+-	res = dma_mapping_error(dev, skb_cb->paddr);
+-	if (res) {
+-		res = -EIO;
++	res = lx_htt_map_frame(dev, msdu, txmode, prefetch_len, DMA_BIT_MASK(35));
++	if (res)
+ 		goto err_free_msdu_id;
+-	}
+@@ -1792,3 +1763,3 @@
+ err_unmap_msdu:
+-	dma_unmap_single(dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);
++	lx_htt_unmap_tx(dev, msdu);
+ err_free_msdu_id:

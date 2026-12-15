@@ -75,10 +75,9 @@ out/host/ir3-kernel: tools/ir3-kernel.cc include/arcturus-engine/kernel.hpp tool
 	@mkdir -p $(dir $@)
 	$(CXX) -std=c++17 -Wall -Wextra -Werror -O1 -g -Iinclude $(MESA_DEFS) $(MESA_INC) -o $@ tools/ir3-kernel.cc $(MESA_LIBS)
 
-# The fixtures are in the repository. They are made again from their sources only where the Mesa host build is, which
-# `make fixtures` and `make air-fixtures` need; without it a source that merely looks newer (a fresh clone writes the
-# files in no particular order) leaves its fixture as it was committed, instead of stopping `make test` on a missing Mesa.
-ifneq ($(wildcard $(MESA_BUILD)/build.ninja),)
+# The fixtures are retained expectations, regenerated only on explicit request.
+# A new checkout's timestamps must not quietly replace a test's expected shader.
+ifneq ($(filter fixtures,$(MAKECMDGOALS)),)
 validation/fixtures/%.hpp: tools/kernels/%.asm out/host/ir3-kernel
 	out/host/ir3-kernel --chip-id $(CHIP_ID) -o $@ $<
 endif
@@ -95,7 +94,10 @@ fixtures: $(KERNEL_FIXTURES)
 # ir3_cmdline.c with the patch applied: one object and one link, no Mesa
 # rebuild, and nothing written into the Mesa tree. IR3_COMPILER= names another
 # (a Mesa build that carries the patch itself).
-LLVM_AS      ?= llvm-as
+# Prefer LLVM 21; an unsupported host writer is not a production AIR defect.
+# Explicit overrides are checked too. Selection is lazy: cross archives and
+# non-Mesa tests do not require any host LLVM installation.
+LLVM_AS      ?= auto
 IR3_COMPILER ?= out/host/ir3_compiler
 IR3_CMDLINE_C = $(MESA_SRC)/src/gallium/drivers/freedreno/ir3/ir3_cmdline.c
 IR3_CMDLINE_ARGS = $(shell grep -s -m1 -A4 '^build src/gallium/drivers/freedreno/ir3_compiler.p/ir3_ir3_cmdline.c.o:' $(MESA_BUILD)/build.ninja \
@@ -121,11 +123,20 @@ out/host/ir3_compiler: out/host/ir3-dump/ir3_cmdline.c tools/kernels.mk
 # keep the .bc: make would otherwise delete it as an intermediate and re-run llvm-as each time
 .SECONDARY:
 
-out/host/kernels/%.bc: tools/kernels/%.ll
+.PHONY: host-bitcode-force
+out/host/kernels/build-config: host-bitcode-force tools/llvm-as.py
 	@mkdir -p $(dir $@)
-	$(LLVM_AS) -o $@ $<
+	@tmp=$$(mktemp $@.XXXXXX); trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+		python3 tools/llvm-as.py --tool '$(LLVM_AS)' --identity > "$$tmp" || exit 1; \
+		if ! cmp -s "$$tmp" $@; then mv -f "$$tmp" $@; fi
 
-ifneq ($(wildcard $(MESA_BUILD)/build.ninja),)
+out/host/kernels/%.bc: tools/kernels/%.ll tools/llvm-as.py out/host/kernels/build-config
+	@mkdir -p $(dir $@)
+	python3 tools/llvm-as.py --tool '$(LLVM_AS)' --output $@ $<
+
+# Expected fixture headers change only on an explicit regeneration request,
+# never because a checkout's timestamps happen to put a source after a header.
+ifneq ($(filter air-fixtures,$(MAKECMDGOALS)),)
 validation/fixtures/%_air.hpp: out/host/kernels/%.bc tools/kernels/%.ll $(IR3_COMPILER)
 	$(IR3_COMPILER) --chip-id $(CHIP_ID) -o $@ -s tools/kernels/$*.ll -n $*_air $< > out/host/kernels/$*.listing
 endif

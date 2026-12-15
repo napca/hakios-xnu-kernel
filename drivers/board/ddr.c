@@ -9,6 +9,7 @@
  *
  *   ddr=1      what the command database has for the memory, and what the sequencer's slots hold: read only
  *   ddr=2      (the default, with cpufreq=1) vote for the most
+ *   ddr=3      beryllium only: request the 596 MHz GPU operating point's peak bandwidth
  *
  * Layouts: Linux drivers/soc/qcom/cmd-db.c, rpmh-rsc.c, drivers/interconnect/qcom/bcm-voter.c.
  */
@@ -140,7 +141,7 @@ ddr_slots(void)
 
 static vm_offset_t ddr_rsc;
 static uint32_t ddr_mc0, ddr_sh0, ddr_acv;
-static bool ddr_voted;
+static bool ddr_voted, ddr_gpu_peak;
 
 /* (bsd/dev/board/input.c: the RPMh command slots are the touch driver's and the Wi-Fi's too) */
 extern void hakios_rpmh_lock(void);
@@ -168,10 +169,69 @@ ddr_rpmh_send(const uint32_t *address, const uint32_t *data, unsigned count)
 	return problem;
 }
 
+/* The A630 uses legacy DCVS with an empty GMU bus table. Linux sdm845.dtsi
+ * requests 6220000 kB/s for gfx-mem at 596 MHz. bcm-voter.c scales peak
+ * by BCM width / node buswidth, then 1000 / BCM unit. Restrict this opt-in
+ * to the actual POCO command database and the fixed 596 MHz profile. */
 static bool
-ddr_rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
+ddr_beryllium_peak(void)
 {
-	return ddr_rpmh_send(address, data, count) == NULL;
+	static const struct {
+		const char *name;
+		uint32_t address, unit, width, vcd, buswidth;
+	} path[] = {
+		{ "MC0", 0x50000, 2000000, 16, 0, 4 },
+		{ "SH0", 0x5003c, 4000000, 64, 1, 16 },
+		{ "ACV", 0x5000c, 1000000, 0, 11, 0 },
+	};
+	const struct hakios_board *b = hakios_board();
+	const struct cmd_db_header *db;
+	uint32_t address[3], data[3], gpu = 0, speed = 0;
+	const char *problem;
+
+	PE_parse_boot_argn("gpu", &gpu, sizeof(gpu));
+	PE_parse_boot_argn("adreno_speed", &speed, sizeof(speed));
+	if (strcmp(b->name, "beryllium") || strcmp(b->soc, "sdm845") || gpu != 1 || speed != 4 ||
+	    b->rpmh.cmd_db != 0x85fe0000 || CMD_DB_SIZE != 0x20000 ||
+	    b->rpmh.rsc != 0x179e0000 || b->rpmh.tcs_offset != 0xd00) {
+		return false;
+	}
+	db = (const struct cmd_db_header *)ml_io_map_wcomb(b->rpmh.cmd_db, CMD_DB_SIZE);
+	if (!db) {
+		return false;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		unsigned slave, length;
+		struct cmd_db_bcm aux;
+		const struct cmd_db_entry *entry = hakios_cmd_db_find(db, CMD_DB_SIZE, path[i].name, CMD_DB_BCM, &slave);
+		if (!entry || entry->address != path[i].address) {
+			return false;
+		}
+		const uint8_t *bytes = hakios_cmd_db_data(db, CMD_DB_SIZE, slave, entry, &length);
+		if (!bytes || length != sizeof(aux)) {
+			return false;
+		}
+		memcpy(&aux, bytes, sizeof(aux));
+		if (aux.unit != path[i].unit || aux.width != path[i].width || aux.vcd != path[i].vcd) {
+			return false;
+		}
+		address[i] = entry->address;
+		uint32_t peak = path[i].buswidth ? 6220000ULL * aux.width / path[i].buswidth * 1000 / aux.unit : BCM_ACV_APPS;
+		data[i] = BCM_VOTE(0, peak);
+	}
+	ddr_rsc = ml_io_map(b->rpmh.rsc, RSC_SIZE);
+	if (!ddr_rsc) {
+		return false;
+	}
+	ddr_mc0 = address[0];
+	ddr_sh0 = address[1];
+	hakios_rpmh_lock();
+	problem = ddr_rpmh_send(address, data, 3);
+	hakios_rpmh_unlock();
+	ddr_gpu_peak = ddr_voted = !problem || strcmp(problem, RPMH_SAYS_NO_ANSWER) == 0;
+	tell("ddr: beryllium gfx-mem peak MC0 %u SH0 %u: %s\n", data[0] & 0x3fff, data[1] & 0x3fff,
+	    problem ? problem : "done");
+	return true;
 }
 
 static const char *
@@ -223,10 +283,15 @@ hakios_ddr_quiesce(void)
 		return;
 	}
 	ddr_voted = false;
-	PE_parse_boot_argn("ddr_rest", &rest, sizeof(rest));
+	if (!ddr_gpu_peak) {
+		PE_parse_boot_argn("ddr_rest", &rest, sizeof(rest));
+	}
 	rest = MIN(rest, 0x3fff);
 	data[0] = data[1] = rest != 0 ? BCM_VOTE(rest, rest) : BCM_COMMIT;     /* 0: no request */
-	done = ddr_rpmh_write(address, data, 2);
+	/* Other cores are stopped. Poll without trying to sleep. */
+	done = hakios_rpmh_send_with_wait(ddr_rsc + hakios_board()->rpmh.tcs_offset,
+	    RSC_MAJOR(rd(ddr_rsc + RSC_DRV_ID)) >= 3 ? RPMH_LAYOUT_V3 : RPMH_LAYOUT_V2,
+	    address, data, 2, true) == NULL;
 	tell("ddr: memory bandwidth vote %u for the loader: %s\n", rest, done ? "done" : "FAILED");
 }
 
@@ -249,5 +314,7 @@ hakios_ddr_init(bool with_cpufreq)
 		ddr_slots();
 	} else if (level == 2) {
 		ddr_raise();
+	} else if (level == 3 && with_cpufreq && !ddr_beryllium_peak()) {
+		tell("ddr: no matching beryllium gfx-mem profile; no vote\n");
 	}
 }

@@ -1,0 +1,24 @@
+--- a/mac.c
++++ b/mac.c
+@@ -4252,4 +4252,21 @@ void ath10k_mgmt_over_wmi_tx_work(struct work_struct *work)
+ 		if (test_bit(ATH10K_FW_FEATURE_MGMT_TX_BY_REF,
+ 			     ar->running_fw->fw_file.fw_features)) {
++			struct ieee80211_hdr *hdr = (void *)skb->data;
++
++			/* WMI advertises and unmaps the final frame length. */
++			if (skb_is_nonlinear(skb) || skb->len < sizeof(hdr->frame_control)) {
++				ieee80211_free_txskb(ar->hw, skb);
++				continue;
++			}
++			if ((ieee80211_is_action(hdr->frame_control) ||
++			     ieee80211_is_deauth(hdr->frame_control) ||
++			     ieee80211_is_disassoc(hdr->frame_control)) &&
++			    ieee80211_has_protected(hdr->frame_control)) {
++				if (skb_tailroom(skb) < IEEE80211_CCMP_MIC_LEN) {
++					ieee80211_free_txskb(ar->hw, skb);
++					continue;
++				}
++				skb_put_zero(skb, IEEE80211_CCMP_MIC_LEN);
++			}
+ 			paddr = dma_map_single(ar->dev, skb->data,
+ 					       skb->len, DMA_TO_DEVICE);

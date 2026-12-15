@@ -67,6 +67,9 @@ enum {
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
 	HAKIOS_HAS_BLUETOOTH_WCN6750 = 1u << 22, /* a WCN6750's Bluetooth on serial engine 7 of the first QUP, BT_EN on pin 85,
 	                                         * as redwood has it (board/bt_wcn6750.c, board/bt_host.c) */
+	HAKIOS_HAS_TOUCH_NOVATEK   = 1u << 23,  /* a Novatek NT36xxx controller on I2C, wired as touch-i2c { } says (board/novatek_ts.c) */
+	HAKIOS_HAS_TORCH_PMI8998   = 1u << 24,  /* the three-channel PMI8998 flash LED module (board/torch.c) */
+	HAKIOS_HAS_BATTERY_PMI8998 = 1u << 25,  /* read-only PMI8998 fuel gauge and SMB2 charger state over SPMI (board/battery.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -75,6 +78,7 @@ enum {
 	HAKIOS_BACKLIGHT_NONE = 0,
 	HAKIOS_BACKLIGHT_DCS  = 1,              /* MIPI DCS 0x51 through the SoC's DSI controller */
 	HAKIOS_BACKLIGHT_SOFT = 2,              /* the display driver darkens the picture */
+	HAKIOS_BACKLIGHT_WLED = 3,              /* PMI8998 WLED sink over SPMI */
 };
 
 /* how a camera sensor's supply is switched (board: sensor@N { } vana, vdig, vio) */
@@ -87,6 +91,34 @@ enum {
 #define HAKIOS_CPU_GROUPS       4               /* groups of cores with a clock of their own, at most */
 #define HAKIOS_TSENS_MAX        8               /* TSENS controllers of a SoC, at most (SM8845 has seven) */
 #define HAKIOS_CAMERA_CLOCKS    8               /* MCLKs, and CSI receivers, of a SoC's camera, at most */
+
+/* Passive SNOC data, NOT feature bits or startup permissions. */
+#define HAKIOS_SNOC_CE_IRQS 12
+#define HAKIOS_SNOC_SUPPLIES 5
+enum { HAKIOS_SNOC_NONE = 0, HAKIOS_SNOC_WCN3990 = 1 };
+enum { HAKIOS_IRQ_NONE = 0, HAKIOS_IRQ_LEVEL_HIGH = 1 };
+enum { HAKIOS_HOST_CAP_STANDARD = 0, HAKIOS_HOST_CAP_SKIP = 1, HAKIOS_HOST_CAP_8BIT = 2 };
+
+struct hakios_memory_range {
+	uint64_t base, size;
+};
+
+/* Placement only: does not reserve, map, assign, zero or authorize access to these pages. */
+struct hakios_remoteproc_memory {
+	struct hakios_memory_range wlan_msa, rmtfs, adsp, mpss, mba;
+};
+
+struct hakios_wifi_snoc {
+	uint8_t present, model, irq_trigger, host_cap_policy;
+	uint64_t mmio_base, mmio_size, smmu_base;
+	uint32_t ce_intids[HAKIOS_SNOC_CE_IRQS]; /* GIC INTIDs, not SPI-relative numbers or synthetic vectors */
+	uint16_t sid, sid_mask;
+	const char *rf_clock, *clock_name, *calibration_variant;
+	struct {
+		const char *name;                /* RPMh command database name; describing it makes no vote */
+		uint32_t min_uv, max_uv;         /* retain microvolts (especially 1304000), not rounded mV */
+	} supplies[HAKIOS_SNOC_SUPPLIES];   /* cx-mx, xo, rfa, ch0, ch1, in that order */
+};
 
 /* the layouts of the cores' frequency hardware (soc: cpufreq { block }; board/cpufreq_hw.h) */
 enum {
@@ -151,7 +183,27 @@ struct hakios_board {
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
 		uint8_t speed_count, default_speed;     /* how many of speeds_khz; the one to run at, counted from 1 */
 		uint32_t speeds_khz[5], speed_levels[5];        /* the core clock's steps and their supply levels */
+		/* An A630 (the SDM845's) has registers where the A660 family has none: the keys below, the a630-*
+		 * ones of gpu { }; 0: the place the SM7325's A660 has for it (board/adreno.c, a630_registers) */
+		uint32_t a630_pll_vote, a630_pll_vote_bit, a630_ddrss_gpu_axi_cbcr;
+		uint32_t a630_gcc_debug_mux, a630_gcc_debug_div, a630_gcc_debug_cbcr;
+		uint32_t a630_gpucc_pll0_mode, a630_gpucc_pll1_mode, a630_gpucc_cxo_aon_cbcr, a630_gpucc_gx_sw_reset;
+		uint32_t a630_gpucc_gx_gdscr, a630_gpucc_gx_gmu_cbcr, a630_gpucc_cx_gdscr, a630_gpucc_ahb_cbcr;
+		uint32_t a630_gpucc_cx_gmu_cbcr, a630_gpucc_cxo_cbcr, a630_gpucc_gmu_rcgr, a630_gpucc_cb_cbcr;
+		uint32_t a630_gpucc_hub_aon_cbcr, a630_gpucc_hub_rcgr, a630_gpucc_hub_cx_int_cbcr;
+		uint32_t a630_gpucc_cx_hw_ctrl, a630_gpucc_gx_domain_misc, a630_gpucc_smmu_vote_cbcr;
+		uint32_t a630_gpucc_debug_mux, a630_gpucc_debug_div, a630_gpucc_debug_cbcr;
+		uint32_t a630_smmu_size;                /* the A630's own SMMU, its context banks' registers */
 	} gpu;
+
+	/* QUSB2 v2 intermediate startup. Supplies are observed, never overwritten:
+	 * the resident loader's active RPMh votes cannot yet be recovered. */
+	struct {
+		uint16_t supply_ppid[3], supply_mv[3];
+		uint8_t impedance, hstx_trim, preemphasis, half_bit;
+		uint32_t trim_fuse;
+		uint8_t trim_shift;
+	} usb_qusb2;
 
 	/* the PMICs' bus (soc: spmi { }): the blocks of the SPMI arbiter this system reads and writes through */
 	struct {
@@ -211,6 +263,7 @@ struct hakios_board {
 	struct {
 		uint32_t aoss;                  /* the always-on processor's mailbox (QMP) */
 		uint32_t ipcc;                  /* the block the processors ring each other through */
+		uint32_t apss;                  /* SDM845 APCS mailbox instead of IPCC; never both */
 		uint32_t smem, smem_size;       /* the memory they share, as the boot loader laid it out */
 		uint32_t smem_lock;             /* the hardware lock that guards its allocations */
 	} ipc;
@@ -241,6 +294,12 @@ struct hakios_board {
 		uint8_t interrupt;              /* low when the chip has something to say (only looked at) */
 		uint8_t f0_calibration;         /* what Android's driver found for this motor's resonance (its trim register) */
 	} haptic;
+	/* Read-only SPMI haptics discovery; does not authorize motor playback. */
+	struct {
+		uint16_t peripheral, misc_peripheral;
+		uint16_t wave_period_us, vmax_mv;
+		uint8_t trim_register, effect[8];
+	} haptic_spmi;
 
 	/*
 	 * The motion sensor (board: imu { }): an ST LSM6DSO or a Bosch BMI160 (the board's feature says which) on two
@@ -329,6 +388,7 @@ struct hakios_board {
 	 * the same from the same file, and the partition's GUIDs besides.)
 	 */
 	struct {
+		uint64_t ufs_hc;
 		uint64_t first_lba, blocks, write_first;
 	} storage;
 
@@ -344,7 +404,15 @@ struct hakios_board {
 		uint32_t memory;                /* where its reserved memory is */
 		uint32_t memory_size;           /* how much of it the image may take */
 		uint32_t charge_counter_divisor;        /* the battery manager's charge counter, in this many parts of a uAh */
+		bool no_proxy_votes;           /* SDM845 PAS has no LCX/LMX proxy domains; XO still required */
+		bool rpmh_xo;                 /* explicit SDM845 active-state XO lifecycle */
 	} adsp;
+
+	/* ADSP-managed SLIMbus: passive data, not permission to start ADSP or DMA. */
+	struct {
+		uint32_t ngd, bam;
+		uint32_t instance;             /* zero-based QMI instance (NGD 1 is instance 0) */
+	} slimbus;
 
 	/* the microphones' codec (board: mic { }) */
 	struct {
@@ -361,6 +429,11 @@ struct hakios_board {
 		char supply[3][8];              /* RPMh's names of the radio's vdd-cx-mx, 1.8 V and 1.3 V; "": not said */
 		const char *board_data, *regdb; /* the radio's board data and regulatory database, in fw-wifi/ */
 	} wifi;
+
+	/* Present/described only (soc/board: wifi-snoc { }, board: remoteproc-memory { }).
+	 * Separate from wifi above: its default radio_model 0 still means WCN6750. */
+	struct hakios_wifi_snoc wifi_snoc;
+	struct hakios_remoteproc_memory remoteproc_memory;
 
 	/* the cameras as the phone has them wired (board: camera { } and its sensor@N { }) */
 	struct {

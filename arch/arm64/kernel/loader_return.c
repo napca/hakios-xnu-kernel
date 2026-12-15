@@ -50,6 +50,8 @@ extern void hakios_adreno_stop(void);
 extern void hakios_adreno_minute(void);
 extern void hakios_wifi_stop(void);
 extern void hakios_wifi_quiesce(void);
+extern void hakios_usb_stop(void);
+extern bool hakios_usb_quiesce(void);
 extern void hakios_adsp_stop(void);
 extern void hakios_adsp_quiesce(void);
 extern void hakios_mpss_stop(void);
@@ -60,6 +62,7 @@ extern void hakios_imu_quiesce(void);
 extern void hakios_goodix_quiesce(void);
 extern void hakios_fts_quiesce(void);
 extern void hakios_ft5x06_quiesce(void);
+extern void hakios_novatek_quiesce(void);
 extern void hakios_torch_quiesce(void);
 extern void hakios_bt_wcn6750_quiesce(void);
 extern void hakios_backlight_quiesce(void);
@@ -76,6 +79,7 @@ extern void hakios_virtio_input_quiesce(void);
 extern void hakios_virtio_sound_quiesce(void);
 extern void hakios_virtio_blk_quiesce(void);
 extern void hakios_var_save_on_return(void);   /* bsd/dev/board/ufs.c: the data volume into the flash */
+extern int disableConsoleOutput;             /* console/serial_console.c: terminal hardware output gate */
 void loader_checkpoint(uint64_t n);
 
 /*
@@ -384,6 +388,8 @@ extern uint64_t loader_stub_slot[4];
  * it has loaded. The addresses are the kernel's virtual ones, filled in by the linker and so
  * valid from the first instruction; the loader knows the distance to the physical ones.
  */
+/* This file is assembled as osfmk/arm64/loader_return.c. */
+#include "../../bsd/dev/board/usb_owner.h"
 struct loader_live {
 	uint64_t magic;                 /* "XNULIVE!" */
 	uint64_t heartbeat;             /* goes up every HV_WDT_PET_SECONDS while the kernel is alive */
@@ -407,6 +413,8 @@ struct loader_live {
 	 * two change, so that the loader never takes one frame's address with another's geometry */
 	volatile uint64_t screen_seq;
 	volatile uint64_t screen_geometry;
+	uint64_t magic5;
+	struct hakios_usb_owner usb_owner;
 };
 
 /*
@@ -424,7 +432,21 @@ struct loader_live loader_live = {
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
 	.magic3 = 0x334556494c554e58ULL,
 	.magic4 = 0x344556494c554e58ULL,
+	.magic5 = 0x354556494c554e58ULL,
 };
+
+bool loader_usb_claim(void);
+bool loader_usb_release(bool halted);
+bool
+loader_usb_claim(void)
+{
+	return hakios_usb_owner_claim(&loader_live.usb_owner);
+}
+bool
+loader_usb_release(bool halted)
+{
+	return hakios_usb_owner_release(&loader_live.usb_owner, halted);
+}
 
 void loader_screen_shown(uint64_t phys);
 void loader_screen_shown_frame(uint64_t phys, uint32_t width, uint32_t height, uint32_t stride);
@@ -543,6 +565,19 @@ loader_jump(uint64_t reason, uint64_t code)
 }
 
 extern char *debug_buf_base, *debug_buf_ptr;
+extern int ufshc_panic_oops(const uint8_t *, uint32_t, bool);
+static bool loader_panic_seen;
+
+/* Called before debugger rendezvous, so the reason survives a later panic-path hang. */
+void
+loader_panic_capture(const char *reason)
+{
+	static uint32_t claimed;
+	if (os_atomic_cmpxchg(&claimed, 0, 1, relaxed)) {
+		loader_panic_seen = true;
+		(void)ufshc_panic_oops((const uint8_t *)reason, (uint32_t)strnlen(reason, 256), false);
+	}
+}
 
 /* bsd/sys/msgbuf.h (not includable from osfmk) */
 struct msgbuf {
@@ -590,8 +625,25 @@ loader_log_append_msgbuf(void)
 void
 loader_return(void)
 {
+	/* Persist before any hardware quiesce/UEFI return can lose the panic log. */
+	if (loader_panic_seen && debug_buf_base != NULL && debug_buf_ptr > debug_buf_base &&
+	    (size_t)(debug_buf_ptr - debug_buf_base) < 256 * 1024) {
+		(void)ufshc_panic_oops((const uint8_t *)debug_buf_base,
+		    (uint32_t)(debug_buf_ptr - debug_buf_base), true);
+	}
 	static bool quiescing;
 
+	/*
+	 * Teardown below stops the other CPUs and masks interrupts, but the
+	 * quiesces still print diagnostics. Stop hardware console output before
+	 * that transition (and before closing UFS). console_suspend() alone is
+	 * insufficient: vcputc_options() ignores poll and takes vcputc_lock, which
+	 * may belong to a stopped CPU. Even suspending drains console ring locks.
+	 * printf still records the message buffer, and drivers retain loader log
+	 * lines directly. This terminal gate does not change normal console policy
+	 * or resume output on the way to the loader.
+	 */
+	disableConsoleOutput = TRUE;
 	hakios_ufs_close();             /* no read of the storage in flight from here on */
 #if defined(GENERIC_PSCI_SMP)
 	/*
@@ -610,11 +662,24 @@ loader_return(void)
 	(void) ml_set_interrupts_enabled(FALSE);
 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
 	if (quiescing) {
+		/* A nested panic must not bypass the new DMA handback contract. */
+		if (!hakios_usb_quiesce()) {
+			for (;;) {
+				__asm__ volatile ("wfe");
+			}
+		}
 		loader_jump(0, 0);
 		return;
 	}
 	quiescing = true;
 	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
+	if (!hakios_usb_quiesce()) {
+		/* Never return to code which may reuse a still-active DMA buffer. The
+		 * watchdog remains the last resort, not an unverified handback. */
+		for (;;) {
+			__asm__ volatile ("wfe");
+		}
+	}
 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
 	hakios_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
@@ -627,6 +692,7 @@ loader_return(void)
 	hakios_goodix_quiesce();       /* the Goodix touch controller's polling stopped, the chip powered down, if it was powered up */
 	hakios_fts_quiesce();          /* the FocalTech touch controller's polling stopped and the chip powered off, likewise */
 	hakios_ft5x06_quiesce();       /* ... and the one on I2C, its bus's pins given back as they were found */
+	hakios_novatek_quiesce();      /* ... and the Novatek controller on I2C */
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_backlight_quiesce();     /* the panel's light back where the loader expects it */
 	hakios_display_quiesce();       /* the panel back on the firmware's framebuffer, the frame on it copied there (flipping) */
@@ -749,6 +815,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+		hakios_usb_stop();
 		hakios_adsp_stop();            /* and the audio DSP */
 		hakios_mpss_stop();            /* and the modem */
 	}
@@ -819,6 +886,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
 		hakios_wifi_stop();
+		hakios_usb_stop();
 		hakios_adsp_stop();
 		hakios_mpss_stop();
 		loader_return();

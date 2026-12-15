@@ -1,0 +1,202 @@
+/dts-v1/;
+
+// Xiaomi POCO F1 (beryllium) board definition.
+// Hardware nodes verified against mainline Linux:
+//   arch/arm64/boot/dts/qcom/sdm845-xiaomi-beryllium-common.dtsi
+//   arch/arm64/boot/dts/qcom/pm8998.dtsi
+//
+// Still required from your phone / UEFI build before first boot:
+//   1. loader { fb-base = <...>; }  (from running loader.efi once via fastboot boot)
+//   2. uefi { fd-base = <...>; fd-size = <...>; }  (from your Mu-Silicium / edk2-sdm845 build)
+//   3. Live /sys/firmware/fdt check for panel variant (Tianma vs EBBG) & cmd-db address.
+/ {
+	name = "beryllium";                     // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi POCO F1";
+	soc = "sdm845";
+	// PM8998 regulators on SID 1; Linux POCO voltages and QUSB2 v2 tuning.
+	// Only already-enabled, ready, exact-voltage supplies are admitted. No RPMh
+	// vote is replaced/withdrawn by this intermediate-state PHY startup.
+	usb-qusb2 {
+		supply-ppid = <0x140 0x14b 0x157>;
+		supply-mv = <880 1800 3088>;
+		impedance = <8>;
+		hstx-trim = <4>;
+		preemphasis = <1>;
+		half-bit = <1>;
+		trim-fuse = <0x007841e8>;
+		trim-shift = <25>;
+	};
+	// Stock live DT: PMI8998 buffer mode, first short effect, no overdrive.
+	// misc phandle 0xa6 resolves to slave 2 misc@900; RC trim at 0xf3.
+	haptic-spmi {
+		peripheral = <0x3c0>;
+		misc-peripheral = <0x209>;
+		trim-register = <0xf3>;
+		wave-period-us = <4878>;
+		vmax-mv = <2812>;
+		effect = <0x3e 0x3e 0xbe 0xa0 0 0 0 0>;
+	};
+
+	// Verified SDM845 core features (still gated by boot-args: buttons=1, cpufreq=1, ddr=1, thermal=1)
+	features = "buttons-pmic", "cpufreq-epss", "ddr-rpmh", "touch-novatek", "gpu-a660", "display-scan", "bluetooth-wcn-uart", "torch-pmi8998", "battery-pmi8998";
+
+	// pmi8998.dtsi: flash on slave 3, temperature alarm on slave 2.
+	// Beryllium's white LED is channel 0. Opt-in only, capped at 100 mA.
+	torch { flash = <0x3d3>; alarm = <0x224>; };
+
+	touch-i2c {
+		sda = <33>;                     // qupv3_se14_i2c SDA (GPIO 33 in NORTH TLMM tile)
+		scl = <34>;                     // qupv3_se14_i2c SCL (GPIO 34 in NORTH TLMM tile)
+		interrupt = <31>;               // novatek,irq-gpio (GPIO 31, bias-pull-down, rising)
+		reset = <32>;                   // novatek,reset-gpio (GPIO 32)
+		address = <0x62>;               // novatek@62 bootloader address (runtime params/touch at 0x01)
+		contacts = <10>;
+		coordinates = <1080 2246>;      // overridden by chip's 0x78 params if non-zero
+	};
+
+	backlight {
+		type = "wled";                  // PMI8998 WLED sink (0x3d900) over SPMI
+	};
+
+	thermal {
+		floor-mhz = <1000 1100>;        // Little (domain 0) and Big (domain 1) thermal floors
+	};
+
+	buttons {
+		pon = <0x008>;                  // pm8998@0 pon@800 (power key + RESIN_N volume down)
+		pon-name = "PM8998 PON";
+		volume-up = <0x0c5>;            // pm8998@0 gpio@c000 gpio6 (0xc0 + 6 - 1)
+		volume-up-name = "GPIO6 of PM8998";
+	};
+
+	rtc {
+		peripheral = <0x060>;           // pm8998@0 rtc@6000
+		name = "PM8998 RTC";
+	};
+
+	loader {
+		fb-base = <0x9d400000>;         // cont_splash framebuffer verified from live /sys/firmware/fdt
+	};
+
+	screen {
+		statusbar-leading-shift = <0>;
+		flip-region = <0x02400000>;     // cont_splash_region@9d400000 size (36 MB)
+	};
+
+	boot {
+		fastboot-product = "beryllium";
+		cpus = <1>;                     // Start with 1 core on first boot; raise to 8 once PSCI SMP is verified
+		bootargs = "debug=0x14e", "serial=3", "cpus=1";
+	};
+
+	gpu {
+		model = "Adreno 630";
+		chip-id = <0x06030001>;         // qcom,kgsl-3d0@5000000 qcom,chipid
+		firmware = "fw";                // a630_gmu.bin, a630_sqe.fw, a630_zap.* in firmware/beryllium/fw/
+		gmem-kb = <1024>;
+		primitive-fifo = <0x00300200>;
+		hang-cycles = <0x3ffff>;
+		speed-fuse = <0x1e1>;
+		gaming-fuse = <0x1ed>;
+		highest-bank-bit = <15>;        // qcom,highest-bank-bit = 0xf
+		gcc-debug-gpucc = <0x13c>;      // Linux's debugcc-sdm845.c: the GPU clock controller's input in GCC's debug mux
+		speeds-khz = <257000 342000 414000 596000 710000>;
+		speed-levels = <64 128 192 320 416>;
+		default-speed = <4>;
+		// An Adreno 630 is not an A660: these registers are where the SDM845 keeps them (gcc-sdm845.c,
+		// gpucc-sdm845.c, sdm845.dtsi's adreno_smmu with its one interrupt cell), not where the SM7325 does
+		a630-pll-vote = <0x52004>;      // gcc_gpu_gpll0_div_clk_src: the 300 MHz tap (gcc-sdm845.c, enable_mask BIT(16))
+		a630-pll-vote-bit = <16>;       // ... which is what the GPU's own clock controller divides
+		a630-ddrss-gpu-axi-cbcr = <0x44038>;    // gcc_ddrss_gpu_axi_clk (gcc-sdm845.c 0x44038)
+		a630-gcc-debug-mux = <0x62000>;
+		a630-gcc-debug-div = <0x62004>;
+		a630-gcc-debug-cbcr = <0x62008>;
+		// gpucc@5090000 (gpucc-sdm845.c: gpu_cc_pll0, gpu_cc_pll1, gpu_cc_cx_gdsc, gpu_cc_gx_gdsc, the gpu_cc_* clocks)
+		a630-gpucc-pll0-mode = <0x0000>;
+		a630-gpucc-pll1-mode = <0x0100>;
+		a630-gpucc-cxo-aon-cbcr = <0x1004>;
+		a630-gpucc-gx-sw-reset = <0x1008>;
+		a630-gpucc-gx-gdscr = <0x100c>;
+		a630-gpucc-gx-gmu-cbcr = <0x1064>;
+		a630-gpucc-cx-gdscr = <0x106c>;
+		a630-gpucc-ahb-cbcr = <0x1078>;
+		a630-gpucc-cx-gmu-cbcr = <0x1098>;
+		a630-gpucc-cxo-cbcr = <0x109c>;
+		a630-gpucc-gmu-rcgr = <0x1120>;
+		a630-gpucc-cb-cbcr = <0x1170>;
+		a630-gpucc-hub-aon-cbcr = <0x1178>;
+		a630-gpucc-hub-rcgr = <0x117c>;
+		a630-gpucc-hub-cx-int-cbcr = <0x1204>;
+		a630-gpucc-cx-hw-ctrl = <0x1540>;
+		a630-gpucc-gx-domain-misc = <0x158c>;
+		a630-gpucc-smmu-vote-cbcr = <0x5000>;
+		a630-gpucc-debug-mux = <0x1568>;
+		a630-gpucc-debug-div = <0x156c>;
+		a630-gpucc-debug-cbcr = <0x1570>;
+		a630-smmu-size = <0x10000>;
+	};
+
+	bluetooth {
+		serial-engine = <0x00898000>;
+		wrapper = <0x008c0000>;
+		clocks = <0x17004 0x17008 0x17750>;
+		clock-source = <0x17754>;
+		vote-register = <0x5200c>;
+		votes = <6 7 16 16 16>;
+		uart-pins = <45 46 47 48>;
+		uart-function = <1>;
+		enable-ppid = <0>;
+		sw-ctrl = <0>;
+		supplies = "ldoa7", "smpa4", "ldoa17", "ldoa25";
+		supply-mv = <1800 1800 1304 3312>;
+		rf-clock = "rfclka2";
+		firmware = "fw";
+		rampatch = "crbtfw21.tlv";
+		nvm = "crnv21.bin";
+	};
+
+	// Passive WCN3990 SNOC policy and reserved-memory placements (ref-linux/sdm845-xiaomi-beryllium-common.dtsi).
+	wifi-snoc {
+		supplies = "ldoa5", "ldoa7", "ldoa17", "ldoa25", "ldoa23";
+		supply-min-uv = <800000 1800000 1304000 3300000 3300000>;
+		supply-max-uv = <800000 1800000 1304000 3312000 3312000>;
+		calibration-variant = "xiaomi_beryllium";
+		host-cap-policy = "skip";
+	};
+
+	remoteproc-memory {
+		wlan-msa = <0x8e300000>;
+		wlan-msa-size = <0x100000>;
+		rmtfs = <0xf6301000>;
+		rmtfs-size = <0x200000>;
+		adsp = <0x8c500000>;
+		adsp-size = <0x1e00000>;
+		mpss = <0x8e400000>;
+		mpss-size = <0x7800000>;
+		mba = <0x96900000>;
+		mba-size = <0x200000>;
+	};
+
+	// Shared ADSP transport port data, NOT enabled in features yet. Before PAS
+	// startup, qualify XO and allocator exclusion for this entire stock carveout.
+	adsp {
+		firmware = "fw";
+		memory = <0x8c500000>;
+		memory-size = <0x1e00000>;
+		proxy-power = "none";          // q6v5_pas SDM845: no LCX/LMX proxy domains
+		rpmh-xo;                      // RPMH_CXO_CLK: active-state shared vote (feature still off)
+	};
+
+	// SDM845 NGD 1, ADSP master. Passive description only; no codec or DMA startup.
+	// linux-sdm845-mainline/sdm845.dtsi: slim-ngd@171c0000 and slimbam.
+	slimbus { ngd = <0x171c0000>; bam = <0x17184000>; instance = <0>; };
+
+	// Verified GPT reclaim: same start/GUID, 20 GiB minus 20 KiB; old payload retained.
+	storage {
+		type-guid = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+		unique-guid = "00000000-0000-0000-0000-000000000000";
+		first-lba = <24795136>;
+		last-lba = <30038010>;
+		write-first = <1310720>;
+	};
+};

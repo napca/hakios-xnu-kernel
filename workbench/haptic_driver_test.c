@@ -17,6 +17,7 @@ static unsigned sda_pin = 36, scl_pin = 37, reset_pin_of_chip = 35;
 #define I2C_DEVICE_SCL          scl_pin
 #define I2C_DEVICE_ADDRESS      0x5a
 #include "i2c_device_model.h"
+#include "spmi_model.h"
 
 extern char log_text[];
 
@@ -102,11 +103,11 @@ pins_changed(void)
 uint32_t
 hakios_test_rd(vm_offset_t address)
 {
+	if (spmi_model_has(address)) return spmi_model_rd(address);
 	i2c_device_looked_at(address);
 	return tlmm_model_rd(address);
 }
 
-void hakios_test_wr(vm_offset_t address, uint32_t value) { tlmm_model_wr(address, value); }
 /* the IOKit service Darwin's haptic server waits for (iokit/Kernel/BoardHaptics.cpp): counted, not made; and taken away */
 static unsigned haptics_published, haptics_gone;
 void HakiosHapticsReady(void);
@@ -177,6 +178,9 @@ void hakios_haptic_quiesce(void);
 #define HAKIOS_MMIO_TEST 1
 #define get haptic_get
 #include "board/board.c"
+static unsigned bus_locks, bus_unlocks;
+void hakios_spmi_lock(void) { bus_locks++; }
+void hakios_spmi_unlock(void) { bus_unlocks++; }
 #include "board/haptic.c"
 #undef get
 
@@ -184,6 +188,54 @@ static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); \
 	fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
 #define WAIT_FOR(cond, ms) do { for (int waited = 0; !(cond) && waited < (ms); waited += 5) usleep(5000); } while (0)
+
+/* Check the commands before the arbiter drops any: a failed write must count
+ * as an attempt, and even a failed PLAY must be followed by EN_CTL1. */
+enum { MOTOR_CHANNEL = 7 };
+static unsigned drop_mask;
+static vm_offset_t motor_base;
+
+void
+hakios_test_wr(vm_offset_t address, uint32_t value)
+{
+	if (!spmi_model_has(address)) {
+		tlmm_model_wr(address, value);
+		return;
+	}
+	if (address == motor_base + CHANNEL_COMMAND) {
+		unsigned i = spmi.transfers;
+		uint32_t reg = i == 0 ? 0x70 : 0x46;
+		CHECK(leaving && i < 2 && value == (reg << 4) && spmi.wdata0[MOTOR_CHANNEL] == 0,
+		    "shutdown command %u: %#x data %#x", i, value, spmi.wdata0[MOTOR_CHANNEL]);
+		spmi.drop_writes = i < 2 && (drop_mask & (1u << i));
+	}
+	spmi_model_wr(address, value);
+}
+
+static void
+spmi_shutdown(unsigned drops)
+{
+	static struct spmi_peripheral motor = { .id = 0x3c0 };
+	spmi.channels = 0x10000000;
+	spmi_channel(MOTOR_CHANNEL, &motor, spmi.ee);
+	motor_base = spmi.channels + MOTOR_CHANNEL * ARB_WRITE_CHANNEL;
+	spmi_hap_write = motor_base;
+	spmi.wdata0[MOTOR_CHANNEL] = 0x80;
+	motor.reg[0x70] = motor.reg[0x46] = 0x80;
+	drop_mask = drops;
+	hakios_haptic_quiesce();
+	CHECK(leaving && !bus_locks && !bus_unlocks, "quiesce: %u locks, %u unlocks", bus_locks, bus_unlocks);
+	CHECK(spmi.transfers == 2 && !spmi.elsewhere && !spmi.denied && !model.elsewhere,
+	    "expected exactly two motor-off attempts, got %u transfers", spmi.transfers);
+	CHECK(motor.reg[0x70] == (drops & 1 ? 0x80 : 0) && motor.reg[0x46] == (drops & 2 ? 0x80 : 0),
+	    "PLAY %#x, EN_CTL1 %#x", motor.reg[0x70], motor.reg[0x46]);
+	CHECK(logged("haptic: spmi shutdown failed") == (drops != 0), "shutdown diagnostic: %s", log_text);
+}
+
+static void spmi_stop(void) { spmi_shutdown(0); }
+static void spmi_stop_play_failed(void) { spmi_shutdown(1); }
+static void spmi_stop_enable_failed(void) { spmi_shutdown(2); }
+static void spmi_stop_both_failed(void) { spmi_shutdown(3); }
 
 /* a phone with the part: the pins where its SoC file has them, the chip held in reset, the bus at rest */
 static void
@@ -936,6 +988,8 @@ main(int argc, char **argv)
 		{ "an_effect_cut_on_a_slow_bus", an_effect_cut_on_a_slow_bus }, { "a_fault_after_a_tap", a_fault_after_a_tap },
 		{ "a_tap_at_a_fixed_gain", a_tap_at_a_fixed_gain }, { "a_tap_by_default_unchanged", a_tap_by_default_unchanged },
 		{ "a_tap_gain_bounded", a_tap_gain_bounded },
+		{ "spmi_stop", spmi_stop }, { "spmi_stop_play_failed", spmi_stop_play_failed },
+		{ "spmi_stop_enable_failed", spmi_stop_enable_failed }, { "spmi_stop_both_failed", spmi_stop_both_failed },
 	};
 
 	if (argc < 2) {

@@ -69,9 +69,9 @@
  * (how long step 7 watches for "up", default 10), adsp_keep=1, adsp_again=1, adsp_return=1 (back
  * to the loader when the steps are over).
  *
- * Nothing here writes a clock or changes a pin. One request goes to RPMh, as Linux makes it: the
- * DSP's two rails, LCX and LMX, at level 384 while it boots, given back when it says it has asked
- * for its own (see rails()).
+ * Nothing here directly writes an LPASS clock or changes a pin. RPMh supplies the proxy rails
+ * LCX/LMX where present; SDM845 explicitly requests its XO through the shared active-state clock
+ * owner. Proxy votes are released at handover, failed startup, or confirmed PAS shutdown.
  *
  * Addresses are from the phone's own device tree (qcom,lpass@3700000, qcom,smp2p-adsp,
  * qcom,glink/adsp, qcom,ipcc@408000, power-controller@c300000, reserved-memory), layouts from
@@ -105,6 +105,7 @@
 #include "cache.h"
 #include "board.h"
 #include "time.h"
+#include "slimbus_qmi.h"
 
 /* What the Wi-Fi's DSP and this one both use (board/wifi.c). */
 extern lck_mtx_t hakios_aop_mailbox_lock;
@@ -451,6 +452,33 @@ static struct block aoss = { "mailbox", 0, 0x400 };              /* where: the S
 #define IPCC_LPASS              3u              /* dt: mboxes of qcom,smp2p-adsp and qcom,glink/adsp */
 
 static struct block ipcc = { "ipcc", 0, 0x1000 };                /* where: the SoC file's ipc { }, at the start */
+static struct block apss = { "apss_shared", 0, 0x1000 };
+
+static bool
+apcs_transport(void)
+{
+	return hakios_board()->ipc.apss != 0 && hakios_board()->ipc.ipcc == 0;
+}
+
+static void
+doorbell_map(void)
+{
+	need(apcs_transport() ? &apss : &ipcc);
+}
+
+static void
+ring_peer(uint32_t client, uint32_t signal)
+{
+	doorbell_map();
+	hakios_barrier();
+	if (apcs_transport()) {
+		unsigned bit = client == IPCC_AOP ? APSS_AOP :
+		    signal == IPCC_SMP2P ? APSS_ADSP_SMP2P : APSS_ADSP_GLINK;
+		wr(apss.base + APSS_IPC, 1u << bit);
+	} else {
+		wr(ipcc.base + IPCC_SEND, client << 16 | signal);
+	}
+}
 
 static struct {
 	uint32_t glink, smp2p, said;
@@ -465,6 +493,10 @@ static struct {
 static void
 doorbells(void)
 {
+	/* APCS has no incoming status/ack registers. SMP2P and GLINK are polled. */
+	if (apcs_transport()) {
+		return;
+	}
 	for (unsigned i = 0; i < 8; i++) {
 		uint32_t who = rd(ipcc.base + IPCC_RECEIVED);
 
@@ -484,6 +516,18 @@ doorbells(void)
 	}
 }
 
+static void
+doorbells_listen(bool enable)
+{
+	doorbell_map();
+	if (apcs_transport()) {
+		return;
+	}
+	doorbells();
+	wr(ipcc.base + (enable ? IPCC_ENABLE : IPCC_DISABLE), IPCC_LPASS << 16 | IPCC_SMP2P);
+	wr(ipcc.base + (enable ? IPCC_ENABLE : IPCC_DISABLE), IPCC_LPASS << 16 | IPCC_GLINK);
+}
+
 static uint32_t our_box;                /* where in the message memory our mailbox is; 0: not open */
 
 static bool
@@ -501,7 +545,7 @@ mailbox_wait(uint32_t offset, uint32_t value, uint32_t ms)
 static void
 ring_aop(void)
 {
-	wr(ipcc.base + IPCC_SEND, IPCC_AOP << 16 | 0);
+	ring_peer(IPCC_AOP, 0);
 }
 
 /* Linux's qmp_open(), as board/wifi.c does it; what is done already is found done. Under the mailbox's lock. */
@@ -511,7 +555,7 @@ mailbox_open(void)
 	uint32_t box, size;
 
 	need(&aoss);
-	need(&ipcc);
+	doorbell_map();
 	if (get(&aoss, "magic", QMP_MAGIC) != QMP_MAGIC_VALUE || get(&aoss, "version", QMP_VERSION) != 1) {
 		printf("adsp: %u: not a mailbox this knows\n", step);
 		return false;
@@ -622,6 +666,7 @@ out:
 #define CMD_DB_SIZE             (hakios_board()->rpmh.cmd_db_size)
 
 #include "cmd_db.h"
+#include "rpmh_clock.h"
 
 static const struct cmd_db_header *cmd_db;
 
@@ -683,6 +728,10 @@ static bool
 rails(uint32_t level)
 {
 	bool done;
+	/* SDM845 has no LCX/LMX proxy domains. This is NOT an XO clock vote. */
+	if (hakios_board()->adsp.no_proxy_votes) {
+		return true;
+	}
 	if (!leaving) hakios_rpmh_lock();
 	done = rails_locked(level);
 	if (!leaving) hakios_rpmh_unlock();
@@ -767,8 +816,12 @@ step_survey(void)
 	    smem_item(ITEM_SMP2P_OURS, &size) ? "there" : "not there", smem_item(478, &size) ? "there" : "NOT THERE",
 	    smem_item(479, &size) ? "there" : "NOT THERE", smem_item(480, &size) ? "there" : "not there (the DSP makes it)");
 	show_crash_reason();
-	need(&ipcc);
-	printf("adsp: %u: the doorbells say %#x\n", step, rd(ipcc.base + IPCC_RECEIVED));
+	if (apcs_transport()) {
+		printf("adsp: %u: APCS notifications: shared memory is polled (no IPCC status)\n", step);
+	} else {
+		doorbell_map();
+		printf("adsp: %u: the doorbells say %#x\n", step, rd(ipcc.base + IPCC_RECEIVED));
+	}
 	return smem_partition(SMEM_US, SMEM_ADSP, &size, &size) != 0;
 }
 
@@ -952,7 +1005,7 @@ step_firmware(void)
 		goto fail;
 	}
 	for (uint32_t i = 0; i < count; i++) {
-		char name[16];
+		char name[24];
 
 		mdt_segment(header, i, &segment);
 		if (!mdt_loaded(&segment)) {
@@ -996,7 +1049,11 @@ step_firmware(void)
 		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || !mdt_header_whole(header, count, size, &hashes)) {
+	/* Split SDM845 firmware packs hashes after the table, even when p_offset
+	 * names their position (usually 0x1000) in the unsplit ELF. TrustZone takes
+	 * this original packed metadata, not a reconstructed/padded ELF. */
+	if (image.segments == 0 || lowest != ADSP_MEMORY ||
+	    (!mdt_header_whole(header, count, size, &hashes) && !mdt_split_metadata(header, count, size, &hashes))) {
 		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
 		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
 		goto fail;
@@ -1032,6 +1089,25 @@ step_mailbox(void)
 
 static LCK_MTX_DECLARE(dsp_lock, &adsp_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
+static bool xo_asked;                   /* includes uncertain acquire/release; cleanup must retry */
+
+static bool
+proxy_release(void)
+{
+	bool done = true;
+	if (xo_asked) {
+		if (hakios_xo_vote(HAKIOS_XO_ADSP, false, leaving)) xo_asked = false;
+		else {
+			printf("adsp: %u: XO release not acknowledged; cleanup remains pending\n", step);
+			done = false;
+		}
+	}
+	if (rails_asked) {
+		if (rails(0)) rails_asked = false;
+		else done = false;
+	}
+	return done;
+}
 static bool dsp_started;
 static bool stopped_by_its_word;
 static uint32_t our_item;
@@ -1091,7 +1167,7 @@ dsp_listen(const struct smp2p *theirs)
 		    step, theirs->flags, smp2p_restart_acked);
 		smem_poke(our_item + SMP2P_AT_FLAGS, (ours.flags & ~SMP2P_RESTART_ACK) | (smp2p_restart_acked ? SMP2P_RESTART_ACK : 0));
 		hakios_barrier();
-		wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+		ring_peer(IPCC_LPASS, IPCC_SMP2P);
 	}
 }
 
@@ -1122,14 +1198,14 @@ dsp_ask_to_stop(uint32_t bound_ms)
 		printf("adsp: %u: the DSP is not asked to stop first: its entry says %#x, not \"up\"\n", step, state);
 		return false;
 	}
-	need(&ipcc);
+	doorbell_map();
 	value_at = at + SMP2P_AT_VALUE((uint32_t)entry);
 	printf("adsp: %u: about to ask the DSP to stop: bit 0 of our entry \"%s\" at %#lx, and its SMP2P doorbell\n", step,
 	    OUR_ENTRY_STOP, SMEM_PHYS + value_at);
 	snprintf(last_write, sizeof(last_write), "step %u asked the audio DSP to stop", step);
 	smem_poke(value_at, ours.entry[entry].value | DSP_STOP);
 	hakios_barrier();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	ring_peer(IPCC_LPASS, IPCC_SMP2P);
 	asked = now = now_us();
 	while (now - asked < bound_ms * 1000ull) {
 		if (dsp_words(&theirs) && (dsp_state(&theirs) & (DSP_STOP_ACK | DSP_FATAL))) {
@@ -1144,11 +1220,14 @@ dsp_ask_to_stop(uint32_t bound_ms)
 	    (now - asked) % 1000, state);
 	smem_poke(value_at, ours.entry[entry].value & ~DSP_STOP);
 	hakios_barrier();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	ring_peer(IPCC_LPASS, IPCC_SMP2P);
 	return (state & DSP_STOP_ACK) != 0;
 }
 
 static void link_stop(void);
+static void slimbus_stop(void);
+static void slimbus_stopped(void);
+static bool audio_up;                   /* APR readiness, also required by SLIMbus */
 
 /* Asked to stop, then shut down by TrustZone, then the always-on processor told that the image is gone. */
 static bool
@@ -1159,6 +1238,7 @@ dsp_shutdown(const char *why)
 
 	printf("adsp: %u: %s: the audio DSP is asked to stop, then TrustZone to shut it down\n", step, why);
 	if (!leaving) {
+		slimbus_stop();                 /* return the bus vote while QRTR still runs */
 		link_stop();
 	}
 	stopped_by_its_word = dsp_ask_to_stop(leaving ? 2000 : 5000);
@@ -1169,20 +1249,36 @@ dsp_shutdown(const char *why)
 		return false;
 	}
 	printf("adsp: %u: THE AUDIO DSP IS SHUT DOWN\n", step);
-	need(&ipcc);
-	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
-	wr(ipcc.base + IPCC_DISABLE, IPCC_LPASS << 16 | IPCC_GLINK);   /* (both of the two step 7 listened for) */
+	doorbells_listen(false);
 	doorbells();
 	dsp_started = false;
+	/* A confirmed PAS shutdown also retires an unacknowledged bus power vote.
+	 * Panic cannot wait for QMI; no NGD/BAM DMA has been started by this probe. */
+	slimbus_stopped();
 	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
-	if (rails_asked) {
-		rails(0);
-		rails_asked = false;
-	}
-	return true;
+	return proxy_release();
 }
 
 /* ---- step 4: TrustZone takes the header ------------------------------------------------------------ */
+
+/* Validate against the extent handed to PAS, not just the (possibly larger)
+ * board reservation. Check again at copy time, before the first mapping. */
+static bool
+image_plan_valid(void)
+{
+	if (image.segments == 0 || image.segments > MAX_SEGMENTS || image.size == 0 ||
+	    (image.size & 0xfff) || image.size > ADSP_MEMORY_SIZE) return false;
+	for (unsigned s = 0; s < image.segments; s++) {
+		uint32_t at = image.segment[s].at, length = image.segment[s].memory_size;
+		if ((at & 7) || length == 0 || at > image.size || length > image.size - at ||
+		    image.segment[s].file_size > length ||
+		    (image.segment[s].file_size != 0 && image.segment[s].file == NULL)) return false;
+		for (unsigned j = 0; j < s; j++) {
+			if (!mdt_apart(at, length, image.segment[j].at, image.segment[j].memory_size)) return false;
+		}
+	}
+	return true;
+}
 
 static bool
 step_header(void)
@@ -1192,7 +1288,13 @@ step_header(void)
 	uint64_t answer = ~0ull;
 	int32_t result;
 
-	if (image.segments == 0) {
+	if (!image_plan_valid()) {
+		return false;
+	}
+	/* PAGE_SIZE is 16 KiB on this XNU, not the firmware's 4-KiB alignment.
+	 * Keep the PAS bounce-buffer bound explicit even for a synthetic plan. */
+	if (image.header == NULL || image.header_size == 0 || image.header_size > PAGE_SIZE) {
+		printf("adsp: %u: PAS metadata does not fit its %u-byte buffer\n", step, (unsigned)PAGE_SIZE);
 		return false;
 	}
 	if (dsp_words(&words)) {
@@ -1258,23 +1360,31 @@ step_image(void)
 	volatile uint64_t *dsp_memory;
 	uint64_t written = 0, cleared = 0, wrong = 0;
 
-	if (image.segments == 0) {
+	image_written = false;
+	/* Check the whole plan before the first write. Some POCO segments end on
+	 * a four-byte (rather than eight-byte) boundary; never round those writes
+	 * up into the following segment or outside the reserved region. */
+	if (!image_plan_valid()) {
+		printf("adsp: %u: invalid segment copy plan: not written\n", step);
 		return false;
 	}
 	announce("put the image's segments into the audio DSP's memory (memory of nobody's until TrustZone starts the DSP), "
 	    "with zeroes where a segment is longer than its file, and read them back");
 	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
+	if (dsp_memory == NULL) {
+		printf("adsp: %u: cannot map the audio DSP's reserved memory\n", step);
+		return false;
+	}
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
 		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
+		uint32_t whole = image.segment[s].memory_size & ~7u;
 
-		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
-			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
-			return false;
-		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
+		for (uint32_t i = 0; i < whole; i += 8) {
 			to[i / 8] = segment_word(s, i);
+		}
+		for (uint32_t i = whole; i < image.segment[s].memory_size; i++) {
+			((volatile uint8_t *)to)[i] = i < image.segment[s].file_size ? image.segment[s].file[i] : 0;
 		}
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
@@ -1282,12 +1392,16 @@ step_image(void)
 	hakios_barrier();
 	for (unsigned s = 0; s < image.segments; s++) {
 		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+		uint32_t whole = image.segment[s].memory_size & ~7u;
 
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
+		for (uint32_t i = 0; i < whole; i += 8) {
 			wrong += from[i / 8] != segment_word(s, i);
 		}
+		for (uint32_t i = whole; i < image.segment[s].memory_size; i++) {
+			wrong += ((volatile uint8_t *)from)[i] != (i < image.segment[s].file_size ? image.segment[s].file[i] : 0);
+		}
 	}
-	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
+	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words/tail bytes differ\n", step,
 	    image.segments, written, cleared, wrong);
 	hakios_barrier();
 	ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
@@ -1301,21 +1415,30 @@ step_image(void)
 static struct block smem_lock = { "shared memory's lock", 0, 0x1000 }; /* where: the SoC file's ipc { }, at the start */
 #define LOCK_OWNER              0x000
 #define LOCK_US                 1u
+#define ITEM_GLINK_DESCRIPTOR   478
+#define ITEM_GLINK_OUR_QUEUE    479
+#define ITEM_GLINK_THEIR_QUEUE  480
+#define GLINK_OUR_QUEUE_BYTES   0x4000u
 
 /* Our item made in the partition, as Linux's qcom_smem_alloc_private() makes one (board/wifi.c: our_item_make()). */
 static bool
-our_item_make(uint32_t partition)
+our_item_make(uint32_t partition, uint32_t item, uint32_t bytes)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
-	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
+	uint32_t item_size, need_bytes;
 	uint32_t owner = ~0u, at;
 	bool made = false;
 
+	if (item > 0xffff || bytes == 0 || bytes > SMEM_SIZE || bytes > UINT32_MAX - 7 - sizeof(entry)) {
+		return false;
+	}
+	item_size = (bytes + 7) & ~7u;
+	need_bytes = sizeof(entry) + item_size;
 	lck_mtx_lock(&hakios_smem_alloc_lock);         /* (the Wi-Fi's start allocates under the same hardware lock) */
 	need(&smem_lock);
 	printf("adsp: %u: about to take the lock (%#x), write an entry for item %u with %u bytes behind it at the partition's mark, "
-	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, ITEM_SMP2P_OURS, item_size, need_bytes);
+	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, item, item_size, need_bytes);
 	snprintf(last_write, sizeof(last_write), "step %u took the shared memory's lock", step);
 	for (uint32_t ms = 0; ms <= 1000; ms++) {
 		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
@@ -1330,14 +1453,17 @@ our_item_make(uint32_t partition)
 		lck_mtx_unlock(&hakios_smem_alloc_lock);
 		return false;
 	}
-	if (!smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.free_cached ||
-	    header.free_cached > header.size) {
+	if (!smem_peek(partition, &header, sizeof(header)) || memcmp(header.magic, "$PRT", 4) != 0 ||
+	    partition > SMEM_SIZE || header.size > SMEM_SIZE - partition ||
+	    header.free_uncached < sizeof(header) || (header.free_uncached & 7) ||
+	    header.free_uncached > header.free_cached || header.free_cached > header.size) {
 		printf("adsp: %u: the partition's marks make no sense: nothing is written\n", step);
 		goto out;
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
-		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == ITEM_SMP2P_OURS ||
-		    entry.size > header.size) {
+		if (header.free_uncached - at < sizeof(entry) || !smem_peek(partition + at, &entry, sizeof(entry)) ||
+		    entry.canary != SMEM_CANARY || entry.item == item ||
+		    (uint64_t)sizeof(entry) + entry.padding_header + entry.size > header.free_uncached - at) {
 			break;
 		}
 		at += sizeof(entry) + entry.padding_header + entry.size;
@@ -1347,14 +1473,17 @@ our_item_make(uint32_t partition)
 		    "nothing is written\n", step, at, header.free_uncached);
 		goto out;
 	}
-	if (at + need_bytes > header.free_cached) {
+	if (need_bytes > header.free_cached - at) {
 		printf("adsp: %u: no room: %u bytes wanted, %u free: nothing is written\n", step, need_bytes, header.free_cached - at);
 		goto out;
 	}
-	smem_poke(partition + at, SMEM_CANARY | ITEM_SMP2P_OURS << 16);
+	smem_poke(partition + at, SMEM_CANARY | item << 16);
 	smem_poke(partition + at + 4, item_size);
-	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
+	smem_poke(partition + at + 8, item_size - bytes);
 	smem_poke(partition + at + 12, 0);
+	for (uint32_t z = 0; z < item_size; z += 4) {
+		smem_poke(partition + at + (uint32_t)sizeof(entry) + z, 0);
+	}
 	hakios_barrier();
 	smem_poke(partition + __offsetof(struct smem_partition, free_uncached), at + need_bytes);
 	hakios_barrier();
@@ -1375,18 +1504,31 @@ step_our_item(void)
 	struct smp2p ours;
 	uint32_t cacheline = 0, size = 0, partition, name[4] = { 0 };
 
-	announce("look for an SMP2P item of ours (429) in our partition with the audio DSP, make it if there is none, and fill it in");
+	announce("make our SMP2P item (429) and GLINK descriptor/queue (478/479) if absent, then fill in our SMP2P item");
 	partition = smem_partition(SMEM_US, SMEM_ADSP, &cacheline, &size);
 	if (partition == 0 || !smem_peek(partition, &header, sizeof(header))) {
 		printf("adsp: %u: there is no such partition\n", step);
 		return false;
 	}
 	our_item = our_item_find();
+	/* These belong to the host, not the DSP: without them a fresh SDM845
+	 * boot cannot negotiate GLINK. Never allocate the peer's RX queue. */
+	for (unsigned i = 0; i < 2; i++) {
+		uint32_t item = i ? ITEM_GLINK_OUR_QUEUE : ITEM_GLINK_DESCRIPTOR;
+		uint32_t bytes = i ? GLINK_OUR_QUEUE_BYTES : 32, have = 0;
+		if (smem_item(item, &have) == 0 && !our_item_make(partition, item, bytes)) {
+			return false;
+		}
+		if (smem_item(item, &have) == 0 || (i ? have < 32u || (have & 7) : have != bytes)) {
+			printf("adsp: %u: GLINK item %u missing or too short\n", step, item);
+			return false;
+		}
+	}
 	if (our_item != 0) {
 		printf("adsp: %u: item %u is there, at %#lx: a kernel before this one made it, and it is used again\n", step,
 		    ITEM_SMP2P_OURS, SMEM_PHYS + our_item);
 	} else {
-		if (!our_item_make(partition)) {
+		if (!our_item_make(partition, ITEM_SMP2P_OURS, (uint32_t)sizeof(struct smp2p))) {
 			return false;
 		}
 		our_item = our_item_find();
@@ -1414,8 +1556,7 @@ step_our_item(void)
 	smem_poke(our_item + SMP2P_AT_VERSION, SMP2P_RESTART_ACKS << 8 | SMP2P_VERSION);
 	hakios_barrier();
 	smp2p_agreed = smp2p_restart_acks = smp2p_restart_acked = false;
-	need(&ipcc);
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_SMP2P);
+	ring_peer(IPCC_LPASS, IPCC_SMP2P);
 	if (!smem_peek(our_item, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC || smp2p_entry(&ours, OUR_ENTRY_STOP) < 0) {
 		printf("adsp: %u: OUR ITEM DOES NOT READ BACK AS WRITTEN\n", step);
 		return false;
@@ -1440,7 +1581,7 @@ step_start(void)
 {
 	struct smp2p words, last;
 	uint64_t answer = ~0ull, started, now, ready_at = 0, limit;
-	uint32_t state = 0, rang, changes = 0, wait_seconds = 10;
+	uint32_t state = 0, changes = 0, wait_seconds = 10;
 	int32_t result;
 	bool have, spoke = false, handed_over = false;
 
@@ -1453,22 +1594,28 @@ step_start(void)
 	have = dsp_words(&last);
 	announce("listen for the audio DSP's doorbells, ask RPMh for its rails, tell the always-on processor that its image is "
 	    "loaded, and ask TrustZone to authenticate the image and let the DSP out of reset");
-	need(&ipcc);
-	for (unsigned i = 0; i < 8 && (rang = rd(ipcc.base + IPCC_RECEIVED)) != IPCC_NOBODY && rang >> 16 == IPCC_LPASS; i++) {
-		put(&ipcc, "heard", IPCC_CLEAR, rang);
-	}
-	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
-	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
+	doorbells_listen(true);
 	bzero(&doorbell, sizeof(doorbell));
 	lck_mtx_lock(&dsp_lock);
 	if (!rails(384)) {
+		doorbells_listen(false);
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
-	rails_asked = true;
+	rails_asked = !hakios_board()->adsp.no_proxy_votes;
+	if (hakios_board()->adsp.rpmh_xo) {
+		xo_asked = true;
+		if (!hakios_xo_vote(HAKIOS_XO_ADSP, true, false)) {
+			printf("adsp: %u: XO acquire failed; DSP will not be authenticated or started\n", step);
+			proxy_release();
+			doorbells_listen(false);
+			lck_mtx_unlock(&dsp_lock);
+			return false;
+		}
+	}
 	if (!mailbox_send("{class: image, res: load_state, name: adsp, val: on}")) {
-		rails(0);
-		rails_asked = false;
+		proxy_release();
+		doorbells_listen(false);
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
@@ -1480,8 +1627,8 @@ step_start(void)
 		printf("adsp: %u: TRUSTZONE DOES NOT START THE AUDIO DSP: the call returns %d, its answer is %#llx\n", step, result,
 		    answer);
 		mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
-		rails(0);
-		rails_asked = false;
+		proxy_release();
+		doorbells_listen(false);
 		lck_mtx_unlock(&dsp_lock);
 		return false;
 	}
@@ -1520,10 +1667,7 @@ step_start(void)
 				printf("adsp: %u: the DSP says it has asked for its own power (bit 2), %llu.%03llu ms after the start: ours is "
 				    "given back\n", step, (now - started) / 1000, (now - started) % 1000);
 				lck_mtx_lock(&dsp_lock);
-				if (rails_asked) {
-					rails(0);
-					rails_asked = false;
-				}
+				proxy_release();
 				lck_mtx_unlock(&dsp_lock);
 			}
 			if (state & DSP_FATAL) {
@@ -1573,9 +1717,6 @@ step_start(void)
 
 /* ---- GLINK (board/wifi.c; items 478 to 480 of our partition with the audio DSP) ------------------- */
 
-#define ITEM_GLINK_DESCRIPTOR   478
-#define ITEM_GLINK_OUR_QUEUE    479
-#define ITEM_GLINK_THEIR_QUEUE  480
 #include "glink_queue.h"             /* the descriptor's words, and the arithmetic of the two queues' marks */
 
 #define GLINK_INTENT_REUSE      1u
@@ -1731,7 +1872,7 @@ glink_put(const void *first, uint32_t first_length, const void *second, uint32_t
 	hakios_barrier();
 	smem_poke(glink.descriptor + GLINK_OUR_HEAD, glink_queue_after(head, padded, glink.ours_size));
 	hakios_barrier();
-	wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
+	ring_peer(IPCC_LPASS, IPCC_GLINK);
 	glink.said++;
 	return true;
 }
@@ -2000,7 +2141,7 @@ glink_pump(void)
 		}
 		case GLINK_READ_NOTIFY:
 			glink_advance(length);
-			wr(ipcc.base + IPCC_SEND, IPCC_LPASS << 16 | IPCC_GLINK);
+			ring_peer(IPCC_LPASS, IPCC_GLINK);
 			break;
 		case GLINK_CLOSE:
 			glink_advance(length);
@@ -2445,6 +2586,182 @@ qrtr_close(struct hakios_qrtr_port *port)
 
 static const struct hakios_qrtr_ops qrtr_ops = { .open = qrtr_open, .send = qrtr_send, .lookup = qrtr_lookup, .close = qrtr_close };
 
+/* ---- SDM845 SLIMbus power prerequisite (not codec setup or audio) -----------
+ * Adapted from Fajita's ADSP SLIMbus sequence, using a private QRTR port rather
+ * than its uncorrelated global QMI reply. The link thread only records replies;
+ * requests/waits and MMIO happen on the bring-up thread. No global QMI transport
+ * replacement: Wi-Fi and other DSP clients keep their own routing. */
+static LCK_MTX_DECLARE(slim_run_lock, &adsp_lock_group);
+static LCK_MTX_DECLARE(slim_reply_lock, &adsp_lock_group);
+static struct {
+	const struct hakios_qrtr_ops *ops;
+	struct hakios_qrtr_port *port;
+	uint32_t node, peer_port;
+	uint16_t next, transaction, message, result, error;
+	bool server, answered, power_maybe;
+} slim;
+
+static void
+slim_server(void *context __unused, bool arrived, uint32_t service, uint32_t version, uint32_t instance,
+    uint32_t node, uint32_t port)
+{
+	if (service != HAKIOS_SLIM_SERVICE || version != 1 || instance != 0 || node == 0 || port == 0) return;
+	lck_mtx_lock(&slim_reply_lock);
+	if (arrived && !slim.server && !slim.power_maybe) {
+		slim.node = node;
+		slim.peer_port = port;
+		slim.server = true;
+	} else if (!arrived && slim.node == node && slim.peer_port == port) {
+		slim.server = false;
+	}
+	lck_mtx_unlock(&slim_reply_lock);
+}
+
+static void
+slim_receive(void *context __unused, uint32_t node, uint32_t port, const void *data, size_t length)
+{
+	uint16_t result, error;
+	lck_mtx_lock(&slim_reply_lock);
+	if (slim.server && slim.node == node && slim.peer_port == port && !slim.answered &&
+	    hakios_slim_response(data, length, slim.transaction, slim.message, &result, &error)) {
+		slim.result = result;
+		slim.error = error;
+		slim.answered = true;
+	}
+	lck_mtx_unlock(&slim_reply_lock);
+}
+
+/* Called with slim_run_lock; callbacks never take that lock. */
+static bool
+slim_ask(uint16_t message, uint32_t instance, bool on)
+{
+	uint8_t request[21];
+	uint32_t node, port;
+	lck_mtx_lock(&slim_reply_lock);
+	if (!slim.server) {
+		lck_mtx_unlock(&slim_reply_lock);
+		return false;
+	}
+	if (++slim.next == 0) slim.next = 1;
+	slim.transaction = slim.next;
+	slim.message = message;
+	slim.answered = false;
+	node = slim.node; port = slim.peer_port;
+	if (message == HAKIOS_SLIM_POWER && on) slim.power_maybe = true;
+	size_t length = hakios_slim_request(request, slim.transaction, message, instance, on);
+	lck_mtx_unlock(&slim_reply_lock);
+	int error = slim.ops->send(slim.port, node, port, request, length);
+	bool ok = false;
+	for (unsigned ms = 0; error == 0 && ms < 1000; ms++) {
+		lck_mtx_lock(&slim_reply_lock);
+		bool done = slim.answered || !slim.server;
+		ok = slim.server && slim.answered && slim.result == 0 && slim.error == 0;
+		lck_mtx_unlock(&slim_reply_lock);
+		if (done) break;
+		sleep_ms(1);
+	}
+	lck_mtx_lock(&slim_reply_lock);
+	slim.transaction = 0;              /* late replies cannot satisfy the next request */
+	if (ok && message == HAKIOS_SLIM_POWER && !on) slim.power_maybe = false;
+	lck_mtx_unlock(&slim_reply_lock);
+	printf("adsp: SLIMbus QMI %#x %s: %s (send %d)\n", message,
+	    message == HAKIOS_SLIM_SELECT ? "ADSP MASTER" : on ? "ACTIVE" : "INACTIVE", ok ? "confirmed" : "NOT confirmed", error);
+	return ok;
+}
+
+static void
+slim_close(void)
+{
+	if (slim.port != NULL) slim.ops->close(slim.port); /* drains callbacks, no reply lock held */
+	slim.port = NULL;
+	lck_mtx_lock(&slim_reply_lock);
+	slim.server = false;
+	slim.transaction = 0;
+	lck_mtx_unlock(&slim_reply_lock);
+}
+
+static void
+slimbus_stop(void)
+{
+	lck_mtx_lock(&slim_run_lock);
+	if (slim.port != NULL) {
+		if (slim.power_maybe && !slim_ask(HAKIOS_SLIM_POWER, 0, false)) {
+			printf("adsp: SLIMbus INACTIVE unconfirmed; PAS shutdown still required\n");
+		}
+		slim_close();
+	}
+	lck_mtx_unlock(&slim_run_lock);
+}
+
+static void
+slimbus_stopped(void)
+{
+	if (leaving) {
+		slim.power_maybe = false;        /* other cores stopped, no callbacks or QMI waits */
+		return;
+	}
+	lck_mtx_lock(&slim_run_lock);
+	lck_mtx_lock(&slim_reply_lock);
+	slim.power_maybe = false;
+	lck_mtx_unlock(&slim_reply_lock);
+	lck_mtx_unlock(&slim_run_lock);
+}
+
+/* Explicit diagnostic only. Successful ACTIVE is required BEFORE mapping even
+ * read-only identities: a clock-gated NGD/BAM access can hang the interconnect.
+ * No BAM pipe setup, reset GPIO, codec write, SMMU change or DMA allocation. */
+static bool
+slimbus_probe(const struct hakios_board *board, const struct hakios_qrtr_ops *ops)
+{
+	if (board == NULL || board->soc == NULL || strcmp(board->soc, "sdm845") != 0 ||
+	    board->slimbus.ngd != 0x171c0000 || board->slimbus.bam != 0x17184000 || board->slimbus.instance != 0 ||
+	    !dsp_started || !audio_up || ops == NULL) return false;
+	lck_mtx_lock(&slim_run_lock);
+	if (slim.port != NULL || slim.power_maybe) {
+		lck_mtx_unlock(&slim_run_lock);
+		return false;                   /* an uncertain old vote is not a new clean session */
+	}
+	slim.ops = ops;
+	slim.port = ops->open(slim_receive, slim_server, NULL);
+	bool ok = false;
+	if (slim.port == NULL) goto out;
+	if (ops->lookup(slim.port, HAKIOS_SLIM_SERVICE, 1, 0) != 0) goto close;
+	for (unsigned ms = 0; ms < 1000; ms++) {
+		lck_mtx_lock(&slim_reply_lock);
+		bool found = slim.server;
+		lck_mtx_unlock(&slim_reply_lock);
+		if (found) break;
+		sleep_ms(1);
+	}
+	if (!slim_ask(HAKIOS_SLIM_SELECT, board->slimbus.instance, true)) goto close;
+	if (slim_ask(HAKIOS_SLIM_POWER, 0, true)) {
+		sleep_ms(10);                  /* Fajita's powered-NGD identity settle interval */
+		vm_offset_t ngd = ml_io_map(board->slimbus.ngd, 0x2000);
+		vm_offset_t bam = ml_io_map(board->slimbus.bam, 0x2000);
+		lck_mtx_lock(&slim_reply_lock);
+		if (ngd != 0 && bam != 0 && slim.server) {
+			uint32_t version = rd(ngd), status = rd(ngd + 0x1004), revision = rd(bam + 0x1000);
+			ok = version != 0 && version != ~0u && revision != 0 && revision != ~0u;
+			printf("adsp: SLIMbus NGD version %#x status %#x, BAM revision %#x (%s identities)\n",
+			    version, status, revision, ok ? "plausible" : "invalid");
+		}
+		lck_mtx_unlock(&slim_reply_lock);
+		if (bam != 0) ml_io_unmap(bam, 0x2000);
+		if (ngd != 0) ml_io_unmap(ngd, 0x2000);
+	}
+	/* Even an ACTIVE timeout may have powered the bus: attempt INACTIVE. If it
+	 * cannot be confirmed keep the port for a normal-stop retry; never touch DMA. */
+	if (slim.power_maybe && !slim_ask(HAKIOS_SLIM_POWER, 0, false)) {
+		ok = false;
+		goto out;
+	}
+close:
+	slim_close();
+out:
+	lck_mtx_unlock(&slim_run_lock);
+	return ok;
+}
+
 /* The audio DSP's QRTR for the rest of the kernel: NULL until the link is up (sys/board/qrtr.h). */
 const struct hakios_qrtr_ops *
 hakios_adsp_qrtr(void)
@@ -2505,7 +2822,6 @@ static struct {
 	bool there;                     /* (written and read with __atomic_*: set after the rest) */
 } apr_answer;
 static uint32_t apr_in, apr_out, apr_next_token = 1;
-static bool audio_up;                   /* the core service has said that the audio services are up (step 11) */
 static uint32_t apr_waited_for;         /* the token a question waits for the answer to; 0: none */
 static hakios_apr_events_t apr_events; /* the sound's (board/sound.c): what nobody waits for */
 static hakios_apr_events_t apr_events_second;  /* the microphones' (board/mic.c) */
@@ -3234,6 +3550,8 @@ steps_over(uint32_t done)
 		printf("adsp: THE AUDIO DSP STAYS ON while the system runs%s\n", link_runs ? ", and the link with it" : "");
 	} else if (dsp_started) {
 		dsp_shutdown("the steps are over");
+	} else {
+		proxy_release();
 	}
 	lck_mtx_unlock(&dsp_lock);
 }
@@ -3261,6 +3579,8 @@ hakios_adsp_stop(void)
 		tell("adsp: the audio DSP is off: it had been up%s (node %u, %u services; audio services %s), it %s, and TrustZone %s\n",
 		    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP", stopped_by_its_word ?
 		    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
+	} else {
+		proxy_release();
 	}
 	lck_mtx_unlock(&dsp_lock);
 }
@@ -3270,12 +3590,10 @@ void
 hakios_adsp_quiesce(void)
 {
 	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
-	if (!dsp_started) {
-		return;
-	}
 	leaving = true;
 	new_from = ~0u;
-	dsp_shutdown("the kernel is on its way back to the loader");
+	if (dsp_started) dsp_shutdown("the kernel is on its way back to the loader");
+	else proxy_release();
 }
 
 static void
@@ -3312,6 +3630,11 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		services += qrtr_servers[i].there;
 	}
 	if (step == STEPS && dsp_started) {
+		uint32_t slim_probe = 0;
+		if (PE_parse_boot_argn("adsp_slim", &slim_probe, sizeof(slim_probe)) && slim_probe == 1) {
+			tell("adsp: SLIMbus power/identity probe: %s (not codec or audio qualification)\n",
+			    slimbus_probe(hakios_board(), &qrtr_ops) ? "completed" : "FAILED");
+		}
 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
@@ -3344,7 +3667,8 @@ hakios_adsp_init(void)
 		    "an adsp { } section\n");
 		return;
 	}
-	if (board->rpmh.cmd_db == 0 || board->rpmh.rsc == 0 || board->ipc.aoss == 0 || board->ipc.ipcc == 0 ||
+	if (board->rpmh.cmd_db == 0 || board->rpmh.rsc == 0 || board->ipc.aoss == 0 ||
+	    ((board->ipc.ipcc == 0) == (board->ipc.apss == 0)) ||
 	    board->ipc.smem == 0 || board->ipc.smem_lock == 0) {
 		printf("adsp: disabled: the SoC file does not say where RPMh and the way to the other processors are (rpmh { }, "
 		    "ipc { }): the DSP's supplies are asked for there, and the DSP is talked to through it\n");
@@ -3353,6 +3677,8 @@ hakios_adsp_init(void)
 	rsc.phys = board->rpmh.rsc;
 	aoss.phys = board->ipc.aoss;
 	ipcc.phys = board->ipc.ipcc;
+	apss.phys = board->ipc.apss;
+	aoss.size = apcs_transport() ? 0x1000 : 0x400;
 	smem_lock.phys = board->ipc.smem_lock;
 	adsp_firmware = board->adsp.firmware;
 	adsp_memory = board->adsp.memory;

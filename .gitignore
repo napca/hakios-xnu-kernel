@@ -1,4 +1,10 @@
 .DS_Store
+# Local agent coordination
+/AGENTS.md
+/TASKS.md
+/PROGRESS.md
+/BLOCKERS.md
+/SKILL.md
 __pycache__/
 *.o
 *.dylib
@@ -59,3 +65,14 @@ qemu-kernel.log
 
 # the board lock bench takes for a run (BOARD.lock at the top)
 /*.lock
+
+# userland and metal generated build outputs
+/userland/xnu-deps/
+/userland/apfs-work/
+/userland/userland/obj/
+/userland/userland/root/
+/userland/userland/hello
+/userland/userland/*.apfs*
+/components/metal/src/rw_null_air.h
+# Retained pre-Arcturus build outputs are evidence, not sources.
+/components/metal/plugin/out/

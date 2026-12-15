@@ -278,7 +278,12 @@ What the loader starts, and what with.
 4. **`Identity`**\
    **Type**: `plist string`\
    **Failsafe**: `OC/Darwin/identity.bin`\
-   **Description**: sent with `RootImage`.
+   **Description**: sent with `RootImage`. Must be a compact `IDNT` v1 blob,
+   at most 32768 bytes, generated from your own firmware with
+   `python3 arch/arm64/boot/mkidentity.py --blob identity.bin DeviceTree.bin`.
+   A raw Apple DeviceTree or IM4P is not this format. Packing refuses malformed
+   identities rather than silently relying on the loader's built-in fallback.
+   This validates the format, not provenance or suitability for the device.
 
 5. **`Resident`**\
    **Type**: `plist string`\

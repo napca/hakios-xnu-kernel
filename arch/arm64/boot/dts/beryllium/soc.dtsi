@@ -1,0 +1,115 @@
+/dts-v1/;
+
+// Qualcomm Snapdragon 845 (SDM845) SoC definition for Xiaomi POCO F1 (beryllium).
+// Addresses verified against mainline Linux:
+//   arch/arm64/boot/dts/qcom/sdm845.dtsi
+//   drivers/clk/qcom/gcc-sdm845.c
+//   drivers/clk/qcom/dispcc-sdm845.c
+// Verify against the phone's live /sys/firmware/fdt once pulled via ADB.
+/ {
+	name = "sdm845";
+	description = "Qualcomm Snapdragon 845 (SDM845)";
+
+	clocks {
+		gcc = <0x00100000>;                     // clock-controller@100000 (qcom,gcc-sdm845)
+		gcc-disp-ahb-cbcr = <0x0b00c>;          // gcc_disp_ahb_clk.halt_reg (gcc-sdm845.c)
+		dispcc = <0x0af00000>;                  // clock-controller@af00000 (qcom,sdm845-dispcc)
+		dispcc-mdss-gdscr = <0x03000>;          // mdss_gdsc.gdscr (dispcc-sdm845.c)
+		dispcc-mdss-ahb-cbcr = <0x04004>;       // disp_cc_mdss_ahb_clk.halt_reg (dispcc-sdm845.c)
+		dispcc-mdss-pclk0-cbcr = <0x02004>;     // disp_cc_mdss_pclk0_clk.halt_reg (dispcc-sdm845.c)
+		dispcc-mdss-mdp-cbcr = <0x0200c>;       // disp_cc_mdss_mdp_clk.halt_reg (dispcc-sdm845.c)
+	};
+
+	display {
+		dsi0 = <0x0ae94000>;                    // mdss_dsi0: dsi@ae94000
+		intf1 = <0x0ae6b800>;                   // qcom,mdss_mdp@ae00000 qcom,sde-intf-off[1] ("dsi")
+		scanout-pipe = <0x0ae05000>;            // qcom,sde-sspp-off[0] (VIG0)
+		scanout-flush-bit = <0>;
+		ctl0 = <0x0ae02000>;                    // qcom,sde-ctl-off[0]
+	};
+
+	spmi {
+		core = <0x0c440000>;                    // spmi@c440000 reg "core"
+		channels = <0x0c600000>;                // reg "chnls"
+		observer = <0x0e600000>;                // reg "obsrvr"
+		cnfg = <0x0c40a000>;                    // reg "cnfg"
+		ee = <0>;
+	};
+
+	smmu {
+		apps = <0x15000000>;                    // apps_smmu: iommu@15000000
+	};
+
+	rpmh {
+		cmd-db = <0x85fe0000>;                  // aop_cmd_db_mem@85fe0000 (sdm845.dtsi; verify in live fdt)
+		cmd-db-size = <0x20000>;
+		rsc = <0x179e0000>;                     // apps_rsc@179c0000 reg "drv-2"
+		tcs-offset = <0xd00>;
+	};
+
+	// SDM845 APCS transport; this description does not enable an ADSP feature.
+	ipc {
+		aoss = <0x0c300000>;
+		apss = <0x17990000>;
+		smem = <0x86000000>;
+		smem-size = <0x200000>;
+		smem-lock = <0x01f43000>;       // TCSR mutex 3, owner register +0
+	};
+
+	thermal {
+		tsens = <0x0c263000 0x0c265000>;        // tsens0@c263000, tsens1@c265000
+	};
+
+	cpufreq {
+		block = "osm";                          // qcom,sdm845-cpufreq-hw (OSM layout)
+		epss = <0x17d43000>;                    // freq-domain0 (4 little cores)
+		epss-domain-size = <0x1400>;
+		domains = <0x17d43000 0x17d45800>;      // freq-domain0, freq-domain1 (not contiguous)
+		domain-cores = <4 4>;
+	};
+
+	platform {
+		io-base = <0x00100000>;                 // Covers gcc (0x00100000) through cpufreq_hw (0x17d43000)
+		io-size = <0x3ff00000>;
+		ufs = <0x01d84000>;                     // ufs_mem_hc: ufshc@1d84000 reg "std"
+		gic-dist = <0x17a00000>;                // intc@17a00000 GICD
+		gic-redist = <0x17a60000>;              // intc@17a00000 GICR * 8
+		gic-redist-size = <0x100000>;
+		vtimer-intid = <19>;                    // arm,armv8-timer virtual timer GIC_PPI 3 (INTID 16 + 3 = 19)
+		cores = <8>;
+		core-shift = <8>;                       // cpu@0, cpu@100, ..., cpu@700
+		small-cores = <0x0f>;                   // cpu0-cpu3 (Kryo 385 Silver)
+		psci = "smc";
+	};
+
+	pins {
+		// SDM845 TLMM NORTH tile (0x03400000 + 0x00500000): GPIO_CFG(n) = 0x03900000 + 0x1000 * n
+		// matches GPIO 31 (INT), GPIO 32 (RESET), GPIO 33 (SDA), GPIO 34 (SCL) for touch-i2c.
+		tlmm = <0x03900000>;
+	};
+
+	adreno {
+		gpu = <0x05000000>;                     // qcom,kgsl-3d0@5000000
+		gmu = <0x0506a000>;                     // qcom,gmu kgsl_gmu_reg
+		gpucc = <0x05090000>;                   // qcom,gpucc@5090000
+		cx-misc = <0x0509e000>;                 // cx_misc
+		smmu = <0x05040000>;                    // arm,smmu-kgsl@5040000
+		pdc = <0x0b280000>;                     // gmu_pdc
+		rscc = <0x0508d000>;                    // rscc (inside gmu + 0x23000)
+		qfprom = <0x00780000>;                  // qfprom_physical
+		tsens = <0x0c265000>;                   // tsens1@c265000
+	};
+
+	// Passive WCN3990 SNOC wiring (ref-linux/sdm845.dtsi wifi@18800000).
+	wifi-snoc {
+		model = "wcn3990";
+		mmio-base = <0x18800000>;
+		mmio-size = <0x800000>;
+		ce-intids = <446 447 448 449 450 451 452 453 454 455 456 457>;
+		irq-trigger = "level-high";
+		smmu-base = <0x15000000>;
+		smmu-stream = <0x40 0x1>;
+		rf-clock = "rfclka2";
+		clock-name = "cxo_ref_clk_pin";
+	};
+};

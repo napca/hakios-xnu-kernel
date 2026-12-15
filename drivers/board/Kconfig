@@ -115,11 +115,14 @@ config QCOM_RTC
 	  without the host with it (board/rtc.c, rtc=0 leaves it alone).
 
 config BATTERY_FROM_LOADER
-	bool "The battery and the charger, as the loader reads them from UEFI's charger drivers"
+	bool "Battery telemetry from the loader or a native PMI8998 fuel gauge"
 	default y
+	select QCOM_SPMI
 	help
 	  What Qualcomm's UEFI reports of the battery, read by the loader and given to Darwin's power source
 	  (board/battery.c, battery=1). Any phone whose UEFI has those protocols.
+	  Boards listing battery-pmi8998 can instead read the native fuel gauge and
+	  SMB2 status over SPMI; charger configuration remains firmware-owned.
 
 config QCOM_THERMAL
 	bool "Temperatures (TSENS) and holding the processors and the panel back when hot"
@@ -201,8 +204,17 @@ config TOUCH_FT5X06
 	  A FocalTech controller of the FT5x06 register family (FT5x06, FT5x46, FT6x36 ...) on two of the SoC's pins as
 	  I2C, driven by hand (board/ft5x06.c, the board's "touch-ft5x06" and touch-i2c { }). No firmware is uploaded.
 
+config TOUCH_NVT
+	bool "Novatek NT36xxx touch screens on I2C"
+	default y
+	select QCOM_TLMM
+	select QCOM_RPMH
+	help
+	  A Novatek NT36xxx controller (e.g. NT36672A) on two of the SoC's pins as I2C, driven by hand
+	  (board/novatek_ts.c, the board's "touch-novatek" and touch-i2c { }).
+
 config ADRENO_A6XX
-	bool "Adreno 6xx GPU (A660 family): started, and Metal's device for Darwin"
+	bool "Adreno 6xx GPU (A630 and A660 families): started, and Metal's device for Darwin"
 	default y
 	select QCOM_GCC
 	select QCOM_RPMH
@@ -210,7 +222,9 @@ config ADRENO_A6XX
 	select QCOM_SCM
 	help
 	  The GPU's clocks, GMU, zap shader and rings, and the service Darwin's Metal stand-in draws through
-	  (board/adreno.c, the board's "gpu-a660", gpu=1).
+	  (board/adreno.c, the board's "gpu-a660", gpu=1). An Adreno 630 (the SDM845's) is started through the
+	  paths its own GMU needs; where its GPU clock controller and the registers around it are, the board
+	  file says (gpu { } a630-*).
 
 config WIFI_WCN6750
 	bool "WCN6750 Wi-Fi on the SoC's Wi-Fi DSP"
@@ -225,6 +239,17 @@ config WIFI_WCN6750
 	  The Wi-Fi DSP started through TrustZone, the radio's firmware and calibration given through QMI, Linux's ath11k
 	  driver (kernel/lx) behind a station boundary, Apple80211's requests answered (board/wifi.c, the board's
 	  "wifi-wcn6750", wifi=1).
+
+config USB_DWC3_SDM845
+	bool "SDM845 DWC3 USB device and Ethernet support"
+	default y
+	select QCOM_GCC
+	select QCOM_SMMU
+	help
+	  The imported DWC3 device path (board/usb.c, usb=1/2). Selection permits
+	  driver entry; it does not establish loader ownership, POCO PHY/DMA
+	  compatibility or a qualified USB network link. Keep usb=0 until the
+	  ownership and return lifecycle in Documentation/fajita-overlap.md is met.
 
 config AUDIO_DSP
 	bool "The audio DSP: sound, the microphones, the battery's details"

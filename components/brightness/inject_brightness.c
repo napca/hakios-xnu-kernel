@@ -17,15 +17,18 @@
  *   copy DisplayBrightnessAuto     the kernel's switch
  *
  * so the kernel decides, and every process sees the same values. Nothing else is touched. A method that is
- * not there, or whose types are not the expected ones, is left alone and said so on standard error. A class
+ * not there, or whose types are not the expected ones, is left alone and logged to /dev/console (standard
+ * error if opening the console fails). A class
  * whose framework is loaded later (a Control Center module's) is looked for again once an image is loaded, on the
  * main queue: the Objective-C runtime tells of a new image with its own lock held, and looking a class up takes it.
  *
- * Boot-arg bl_trace=1: every key set or asked for through these methods, with its value, on standard error
+ * Boot-arg bl_trace=1: every key set or asked for through these methods, with its value, on the same log
  * (to find the keys of a newer Darwin).
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <dispatch/dispatch.h>
+#include <fcntl.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
@@ -41,14 +44,40 @@ typedef id (*copy_fn)(id, SEL, id);
 enum { CLIENT, SERVER, CLASSES };
 static const char *const class_names[CLASSES] = { "BrightnessSystemClient", "BrightnessSystem" };
 static set_fn original_set[CLASSES];
+static void (*original_server_void)(id, SEL, id, id);
 static copy_fn original_copy[CLASSES];
 static bool trace;
 static char process[64] = "?";
+static int say_fd = 2;
+static io_connect_t log_connection;
+
+static void
+open_log_connection(void)
+{
+	if (log_connection != IO_OBJECT_NULL) {
+		return;
+	}
+	io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+	if (service != IO_OBJECT_NULL) {
+		IOServiceOpen(service, mach_task_self(), 0, &log_connection);
+		IOObjectRelease(service);
+	}
+}
 
 static void
 say(const char *text)
 {
-	write(2, text, strlen(text));
+	write(say_fd, text, strlen(text));
+	/* Console writes need not reach the native-oops msgbuf. Use the existing
+	 * Metal diagnostic bridge too, bounded so slider tracing cannot fill it.
+	 * This opens a diagnostic client; it does not submit GPU work. */
+	static unsigned lines;
+	open_log_connection();
+	if (log_connection != IO_OBJECT_NULL && __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) < 96) {
+		char line[512];
+		strlcpy(line, text, sizeof(line));
+		IOConnectCallMethod(log_connection, 99, NULL, 0, line, strlen(line) + 1, NULL, NULL, NULL, NULL);
+	}
 }
 
 static bool
@@ -110,13 +139,19 @@ trace_key(const char *what, int which, CFTypeRef key, CFTypeRef value)
 }
 
 /* What the kernel is told, for a property of ours (any other is not looked at). */
-static void
+static bool
 to_kernel(CFTypeRef key, CFTypeRef value)
 {
 	double number;
 
+	/* CoreBrightness's server also receives a request dictionary, as observed
+	 * by the Dipper bridge. Only unwrap this property, not arbitrary values. */
+	if (key_is(key, CFSTR("DisplayBrightness")) && value != NULL &&
+	    CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		value = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Brightness"));
+	}
 	if (!number_of(value, &number)) {
-		return;
+		return false;
 	}
 	if (key_is(key, CFSTR("DisplayBrightness"))) {
 		/*
@@ -124,12 +159,67 @@ to_kernel(CFTypeRef key, CFTypeRef value)
 		 * and a NaN, which no comparison keeps out, became level 0 -- a dark panel -- on this processor)
 		 */
 		if (!(number == number)) {
-			return;
+			return false;
 		}
 		number = number < 0.0 ? 0.0 : number > 1.0 ? 1.0 : number;
-		write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
+		return write_value("hw.backlight.level", (int)(number * 1000.0 + 0.5));
 	} else if (key_is(key, CFSTR("DisplayBrightnessAuto"))) {
-		write_value("hw.backlight.auto", number != 0.0);
+		return write_value("hw.backlight.auto", number != 0.0);
+	}
+	return false;
+}
+
+/* Server setters also receive transient dimming and sensor updates: only the
+ * user-facing clients save choices. An explicit user lets root's backboardd
+ * restore the same mobile Preferences domain kept by var_store_settings. */
+static void
+save_choice(int which, CFTypeRef key)
+{
+	if (which != CLIENT || (strcmp(process, "SpringBoard") != 0 && strcmp(process, "Preferences") != 0)) {
+		return;
+	}
+	bool level = key_is(key, CFSTR("DisplayBrightness"));
+	if (!level && !key_is(key, CFSTR("DisplayBrightnessAuto"))) {
+		return;
+	}
+	int accepted;
+	if (!read_value(level ? "hw.backlight.level" : "hw.backlight.auto", &accepted)) {
+		return;
+	}
+	double number = level ? accepted / 1000.0 : (accepted != 0);
+	CFNumberRef saved = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &number);
+	if (saved != NULL) {
+		CFPreferencesSetValue((CFStringRef)key, saved, CFSTR("com.hakios.brightness"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		if (!CFPreferencesSynchronize(CFSTR("com.hakios.brightness"), CFSTR("mobile"), kCFPreferencesAnyHost)) {
+			say("hakios-brightness: preference synchronization failed\n");
+		}
+		CFRelease(saved);
+	}
+}
+
+static void
+restore_choices(void)
+{
+	/* Once in the hardware-owning process, not on each Settings/SpringBoard
+	 * restart. Missing/invalid records leave normal kernel defaults alone. */
+	if (strcmp(process, "backboardd") != 0) {
+		return;
+	}
+	CFPreferencesSynchronize(CFSTR("com.hakios.brightness"), CFSTR("mobile"), kCFPreferencesAnyHost);
+	const CFStringRef keys[] = { CFSTR("DisplayBrightness"), CFSTR("DisplayBrightnessAuto") };
+	for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+		CFTypeRef value = CFPreferencesCopyValue(keys[i], CFSTR("com.hakios.brightness"), CFSTR("mobile"), kCFPreferencesAnyHost);
+		double number;
+		if (value == NULL) {
+			continue;
+		}
+		bool valid = number_of(value, &number) && number >= 0.0 && number <= 1.0 &&
+		    (i == 0 || number == 0.0 || number == 1.0);
+		if (valid && to_kernel(keys[i], value)) {
+			say(i == 0 ? "hakios-brightness: restored saved brightness\n" :
+			    "hakios-brightness: restored saved automatic brightness\n");
+		}
+		CFRelease(value);
 	}
 }
 
@@ -143,8 +233,11 @@ from_kernel(CFTypeRef key)
 		int automatic = 0;
 		float level;
 
-		if (!read_value(read_value("hw.backlight.auto", &automatic) && automatic ? "hw.backlight.shown" : "hw.backlight.level",
-		    &value)) {
+		/* If the mode cannot be read, choosing level would report a stale/manual
+		 * value while automatic brightness may be showing something else. Let the
+		 * original CoreBrightness method answer instead. */
+		if (!read_value("hw.backlight.auto", &automatic) ||
+		    !read_value(automatic ? "hw.backlight.shown" : "hw.backlight.level", &value)) {
 			return NULL;
 		}
 		level = (float)value / 1000.0f;
@@ -156,6 +249,17 @@ from_kernel(CFTypeRef key)
 		}
 		return CFRetain(value ? kCFBooleanTrue : kCFBooleanFalse);
 	}
+	if (key_is(key, CFSTR("CBBrightnessControlAvailable"))) {
+		return CFRetain(kCFBooleanTrue);
+	}
+	if (key_is(key, CFSTR("DisplayBrightnessFactor"))) {
+		float factor;
+		if (!read_value("hw.backlight.power", &value)) {
+			return NULL;
+		}
+		factor = value != 0 ? 1.0f : 0.0f;
+		return CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &factor);
+	}
 	return NULL;
 }
 
@@ -163,8 +267,15 @@ static signed char
 set_property(int which, id self, SEL selector, id value, id key)
 {
 	trace_key("set", which, (CFTypeRef)key, (CFTypeRef)value);
-	to_kernel((CFTypeRef)key, (CFTypeRef)value);
-	return original_set[which](self, selector, value, key);
+	bool applied = to_kernel((CFTypeRef)key, (CFTypeRef)value);
+	if (applied) {
+		save_choice(which, (CFTypeRef)key);
+	}
+	signed char answer = original_set[which](self, selector, value, key);
+	/* CoreBrightness can reject the request because no Apple panel exists.
+	 * The caller must still see success when OUR backend accepted it. Do not
+	 * mask failures for unrelated keys or a failed hardware bridge. */
+	return applied ? 1 : answer;
 }
 
 static id
@@ -184,6 +295,14 @@ copy_property(int which, id self, SEL selector, id key)
 
 static signed char client_set(id s, SEL c, id v, id k) { return set_property(CLIENT, s, c, v, k); }
 static signed char server_set(id s, SEL c, id v, id k) { return set_property(SERVER, s, c, v, k); }
+/* BrightnessSystem's server setter can return void. Keep an ABI-correct
+ * wrapper rather than invoking it through the client's boolean prototype. */
+static void server_set_void(id s, SEL c, id v, id k)
+{
+	trace_key("set", SERVER, (CFTypeRef)k, (CFTypeRef)v);
+	to_kernel((CFTypeRef)k, (CFTypeRef)v);
+	original_server_void(s, c, v, k);
+}
 static id client_copy(id s, SEL c, id k) { return copy_property(CLIENT, s, c, k); }
 static id server_copy(id s, SEL c, id k) { return copy_property(SERVER, s, c, k); }
 static const IMP set_imps[CLASSES] = { (IMP)client_set, (IMP)server_set };
@@ -228,12 +347,16 @@ hook(int which)
 		original_set[which] = (set_fn)method_getImplementation(set);
 		method_setImplementation(set, set_imps[which]);
 	}
+	if (which == SERVER && set != NULL && strcmp(set_types, "v@:@@") == 0) {
+		original_server_void = (void (*)(id, SEL, id, id))method_getImplementation(set);
+		method_setImplementation(set, (IMP)server_set_void);
+	}
 	if (copy != NULL && types_of(copy, copy_types, sizeof(copy_types)) && strcmp(copy_types, "@@:@") == 0) {
 		original_copy[which] = (copy_fn)method_getImplementation(copy);
 		method_setImplementation(copy, copy_imps[which]);
 	}
 	snprintf(line, sizeof(line), "hakios-brightness: %s: %s: setProperty:forKey: %s (%s), copyPropertyForKey: %s (%s)\n",
-	    process, class_names[which], original_set[which] ? "ours" : "LEFT ALONE", set_types,
+	    process, class_names[which], (original_set[which] || (which == SERVER && original_server_void)) ? "ours" : "LEFT ALONE", set_types,
 	    original_copy[which] ? "ours" : "LEFT ALONE", copy_types);
 	say(line);
 }
@@ -281,6 +404,13 @@ brightness_init(void)
 		trace = strstr(arguments, "bl_trace=1") != NULL;
 	}
 	{
+		int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_CLOEXEC);
+
+		if (fd >= 0) {
+			say_fd = fd;
+		}
+	}
+	{
 		const char *name = getprogname();
 
 		if (name != NULL) {
@@ -288,6 +418,15 @@ brightness_init(void)
 		}
 	}
 	backend_ok = sysctlbyname("hw.backlight.backend", backend, &backend_size, NULL, 0) == 0;
+	open_log_connection();
+	backend[sizeof(backend) - 1] = '\0';
+	{
+		char line[160];
+
+		snprintf(line, sizeof(line), "hakios-brightness: %s: loaded, backend=%s trace=%d\n",
+		    process, backend_ok ? backend : "unavailable", trace);
+		say(line);
+	}
 	if (!backend_ok || strcmp(backend, "none") == 0) {
 		char line[160];
 
@@ -296,6 +435,7 @@ brightness_init(void)
 		say(line);
 		return;
 	}
+	restore_choices();
 	for (int which = 0; which < CLASSES; which++) {
 		hook(which);
 	}

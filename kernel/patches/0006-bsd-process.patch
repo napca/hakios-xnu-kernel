@@ -493,6 +493,19 @@ diff --git a/bsd/kern/kern_event.c b/bsd/kern/kern_event.c
  	if (m == 0) {
  		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
  		return ENOMEM;
+diff --git a/bsd/kern/kern_xxx.c b/bsd/kern/kern_xxx.c
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -151,6 +151,9 @@ skip_cred_check:
+ #endif
+ #endif
+ 	if (!error) {
++		/* Identify a userspace-requested shutdown in native oops evidence. */
++		printf("exec: reboot by %s[%d] opt=%#x\n", proc_best_name(p),
++		    proc_getpid(p), uap->opt);
+ 		OSBitOrAtomic(P_REBOOT, &p->p_flag);  /* No more signals for this proc */
+ 		error = reboot_kernel(uap->opt, message);
+ 	}
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
@@ -1222,12 +1235,12 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +	/* one more variable for the programs that get our library inside them (see exec_inject_env) */
 +	if (exec_inject_env(imgp, inject_env, sizeof(inject_env))) {
 +		{
-+			extern void loader_log_line(const char *line);
-+			char line[160];
++			static uint32_t said;
++			uint32_t enabled = 0;
 +
-+			snprintf(line, sizeof(line), "exec: %.*s gets %s\n", (int)imgp->ip_ndp->ni_cnd.cn_namelen,
-+			    imgp->ip_ndp->ni_cnd.cn_nameptr, inject_env);
-+			loader_log_line(line);
++			if (PE_parse_boot_argn("inject_trace", &enabled, sizeof(enabled)) && enabled &&
++			    OSIncrementAtomic((volatile SInt32 *)&said) <= 32)
++				printf("exec-inject: %.*s gets %s\n", (int)imgp->ip_ndp->ni_cnd.cn_namelen, imgp->ip_ndp->ni_cnd.cn_nameptr, inject_env);
 +		}
 +		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(inject_env), UIO_SYSSPACE, TRUE);
 +		if (error) {

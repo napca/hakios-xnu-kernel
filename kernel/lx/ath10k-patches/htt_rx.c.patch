@@ -1,0 +1,8 @@
+--- a/htt_rx.c
++++ b/htt_rx.c
+@@ -281,2 +281,3 @@ int ath10k_htt_rx_ring_refill(struct ath10k *ar)
+-	if (ret)
+-		ath10k_htt_rx_ring_free(htt);
++	/* On failure core_start goes straight to hif_stop, then htt_rx_free.
++	 * Keep a partial fill pinned until NAPI has drained and the SNOC
++	 * arena is retired, just like any other startup failure. */

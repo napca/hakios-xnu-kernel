@@ -1,0 +1,9 @@
+--- a/txrx.c
++++ b/txrx.c
+@@ -12,1 +12,2 @@
+-#include "debug.h"
++#include "debug.h"
++#include <lx_htt_dma.h>
+@@ -95,1 +96,1 @@ int ath10k_txrx_tx_unref(struct ath10k_htt *htt,
+-		dma_unmap_single(dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);
++		lx_htt_unmap_tx(dev, msdu);

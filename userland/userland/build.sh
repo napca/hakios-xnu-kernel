@@ -215,6 +215,8 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 	if [ -z "$PREBUILT" ]; then
 		# ordinary dynamically linked programs of our own, built against the Darwin SDK
 		$DYN -o obj/hello_dyn src/hello_dyn.c
+		$DYN -framework CoreFoundation -framework IOKit -o obj/aks_restore src/aks_restore.c &&
+			${LDID:-ldid} -Ssrc/aks_restore.entitlements obj/aks_restore
 		$DYN -framework CoreFoundation -o obj/svc_test src/svc_test.c
 		$DYN -Wno-four-char-constants -framework CoreFoundation -framework IOSurface -o obj/surf_test src/surf_test.c
 		# an IOSurface of ours imported as a texture of the GPU, written through one view
@@ -305,7 +307,7 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 		$DYN -o obj/vol_ls src/vol_ls.c
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o obj/snap_test src/snap_test.c
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework CoreText -o obj/font_test src/font_test.c
-		$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -o obj/net_test src/net_test.m
+		$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o obj/net_test src/net_test.m
 		# (the account database answers only a client with the entitlements its own daemons hold: ../../components/apple-id/first-generation/store_test.m)
 		$DYN -fobjc-arc -framework Foundation -framework Accounts -o obj/store_test ../../components/apple-id/first-generation/store_test.m &&
 			{ ${LDID:-ldid} -S../../components/apple-id/first-generation/store_test.entitlements obj/store_test 2>/dev/null ||
@@ -331,7 +333,7 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 			-Wl,-U,_IOMobileFramebufferSwapBegin -Wl,-U,_IOMobileFramebufferSwapEnd -Wl,-U,_IOMobileFramebufferSwapSetLayer \
 			-Wl,-U,_IOMobileFramebufferSwapSetEventWait -Wl,-U,_IOMobileFramebufferSwapSetEventSignal \
 			-o obj/libhakios26.dylib src/inject26.c &&   # (the framework's five calls: dyld finds them in backboardd, which has it)
-			/usr/bin/codesign -f -s - obj/libhakios26.dylib   # Darwin 26's dyld: "missing code signature" otherwise
+			{ [ -x /usr/bin/codesign ] && /usr/bin/codesign -f -s - obj/libhakios26.dylib || ${LDID:-ldid} -S obj/libhakios26.dylib 2>/dev/null || true; }   # Darwin 26's dyld: "missing code signature" otherwise
 		# ... the tweak loader of the package manager's prefix (../../components/tweaks/inject_tweaks.c): it goes into a
 		# program either as the one library the kernel inserts or opened by a library of ours
 		$DYN -dynamiclib -install_name /hakios/lib/libhakios-tweaks.dylib -framework CoreFoundation -lobjc \
@@ -376,10 +378,12 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 			# contract warns about, and nothing in it said so. Silence is what made it expensive:
 			# the library is stripped, so the driver found the symbols it wanted and read a stride
 			# where a pixel format was.
-			[ "$(cat $M/built-from-air 2>/dev/null)" = "$(cat ../../components/metal/tools/mesa/air/* | sha256sum)" ] || {
-				echo "build.sh: ../../components/metal/tools/mesa/air/ has changed since libhakios-air.dylib was built"
-				AIR=1 ../../components/metal/tools/mk-mesa.sh
-			}
+			if [ "${AIR:-1}" = 1 ]; then
+				[ "$(cat $M/built-from-air 2>/dev/null)" = "$(cat ../../components/metal/tools/mesa/air/* | sha256sum)" ] || {
+					echo "build.sh: ../../components/metal/tools/mesa/air/ has changed since libhakios-air.dylib was built"
+					AIR=1 ../../components/metal/tools/mk-mesa.sh
+				}
+			fi
 			./mkeagl.py src/eagl_slots.txt $M/gl.xml $M/exported-gl.txt src/eagl.c > obj/eagl_gen.h
 			$DYN -dynamiclib -install_name /hakios/lib/libhakios-gl.dylib -Iobj -framework CoreFoundation \
 				-framework IOKit -framework IOSurface -lobjc $M/libOSMesa.8.dylib -o obj/libhakios-gl.dylib \
@@ -440,6 +444,7 @@ if [ -d $DARWIN_FW/rootfs/usr/lib ]; then
 	# application launched by SpringBoard is a process this file cannot promise that about.
 	[ -f obj/HakiosTriangle ] && cp obj/HakiosTriangle root/bin/triangle_app
 	for f in $EXTRA; do cp "$f" root/bin/; done
+	[ -f obj/aks_restore ] && cp obj/aks_restore root/bin/
 	#
 	# ... and the application bundle itself, staged in obj/ and copied into
 	# sysroot/Applications by the system image below.
@@ -574,7 +579,7 @@ PY
 	# the data migration is marked done for the build in the image, not for Darwin 16.5's: with another
 	# LastSystemVersion Darwin 26 runs every migration plugin at boot, and SpringBoard waits for them
 	# (BKSSystemShellService ... waitForDataMigration); Darwin 26 also reads it as com.apple.DataMigration
-	build=$(python3 -c "import plistlib; print(plistlib.load(open('$DARWIN_FW/BuildManifest.plist','rb'))['ProductBuildVersion'])" 2>/dev/null)
+	build=$(python3 -c "import plistlib; print(plistlib.load(open('$DARWIN_FW/BuildManifest.plist','rb'))['ProductBuildVersion'])" 2>/dev/null || true)
 	if [ -n "$build" ]; then
 		p=root/var/mobile/Library/Preferences
 		sed -i -e "s/20F66/$build/g" $p/com.apple.migration.plist
@@ -741,6 +746,11 @@ mkdir -p root/empty root/xpc root/hal
 for f in extensions.plist extensions.plist.sig; do
 	[ -f $DARWIN_FW/rootfs/System/Library/xpc/$f ] && cp $DARWIN_FW/rootfs/System/Library/xpc/$f root/xpc/
 done
+# Normal boot (not restore) requires a real selected-job cache. Opt-in on both
+# sides: build with LAUNCHD_JOB_CACHE=1 and boot with launchd_job_cache=1.
+if [ "${LAUNCHD_JOB_CACHE:-0}" = 1 ]; then
+	python3 mkjobcache.py "$DARWIN_FW/rootfs/System/Library/xpc/launchd.plist" root/LaunchDaemons root/xpc/launchd.plist
+fi
 [ -d root/lib/HakiosAudio.driver ] && ln -s /hakios/lib/HakiosAudio.driver root/hal/HakiosAudio.driver
 # Darwin 26's dyld loads no arm64e code without a code signature ("missing code signature"), whatever
 # this kernel's AMFI would make of it: every Mach-O of ours that has none gets an ad-hoc one. One that
@@ -767,6 +777,11 @@ if [ "$ARCH" = arm64e ]; then
 fi
 # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
 # as it is, which the kernel's drivers use where it lies in memory (bsd/dev/board/image.c)
+if [ "${LAUNCHD_JOB_CACHE:-0}" = 1 ]; then
+	# Normal boot requires platform helpers; mini-AMFI already recognizes ad-hoc
+	# CodeDirectories. Keep entitlements, and fail packaging if signing fails.
+	python3 sign_helpers.py root --ldid "${LDID:-ldid}" > obj/helper-signatures.json
+fi
 python3 ../../tools/apfs/mkapfs.py -z --plain fw -o root.apfs hakios=root | tail -1; [ "${PIPESTATUS[0]}" = 0 ] || { echo "build.sh: mkapfs failed" >&2; exit 1; }
 # (readable by its owner alone while it carries a secret)
 [ -z "$secrets" ] || chmod 600 root.apfs
@@ -869,7 +884,12 @@ if [ -f $DARWIN_FW/system.manifest ] && [ -f $CACHE/dyld_shared_cache_$ARCH ] &&
 		rm -f "$SYSROOT_DIR/.clone-complete"
 	else
 		rm -rf "$SYSROOT_DIR"
-		/bin/cp -cR $DARWIN_FW/rootfs "$SYSROOT_DIR"
+		if [ "$(uname)" = Darwin ]; then
+			/bin/cp -cR $DARWIN_FW/rootfs "$SYSROOT_DIR"
+		else
+			mkdir -p "$(dirname "$SYSROOT_DIR")"
+			cp -a --reflink=auto $DARWIN_FW/rootfs "$SYSROOT_DIR"
+		fi
 	fi
 	ln -s "$SYSROOT_DIR" sysroot
 	# launchd must load our choice of jobs, not all 500 that Darwin has

@@ -22,7 +22,10 @@ void	 lx_os_free(void *memory, unsigned long size);
  * Memory the radio itself reads and writes: whole pages, zeroed, which the radio knows from
  * *address on (the machine says where: the radio sees memory through an SMMU). What either
  * side writes the other sees at once: the processor's cache is not in between, which makes
- * reading it slow. NULL when there is none; never given back.
+ * reading it slow. NULL when there is none; never given back. Failed/uncertain
+ * device publication retains the backing allocation and refuses further DMA
+ * allocation until a future confirmed-detach release contract exists; a NULL
+ * result is not proof that no memory was pinned. *address changes only on success.
  */
 void	*lx_os_radio_memory(unsigned long size, unsigned long long *address);
 void	*lx_os_map_registers(unsigned long long physical, unsigned long size);	/* never unmapped */
@@ -54,6 +57,16 @@ void	 lx_os_random(void *buffer, unsigned long size);	/* bytes nobody can guess 
 unsigned lx_os_option(const char *name);
 /* Physical radio model: 0 WCN6750/AHB, 1 WCN6855 HW2.0/PCIe. */
 unsigned lx_os_radio_model(void);
+/* Read-only WCN3990 description across the XNU/LinuxKPI boundary. This is not
+ * startup, allocation or DMA ownership admission. All fields copied on success;
+ * no pointers to either kernel's private types cross this boundary. */
+enum { LX_SNOC_HOST_CAP_STANDARD = 0, LX_SNOC_HOST_CAP_SKIP = 1, LX_SNOC_HOST_CAP_8BIT = 2 };
+struct lx_snoc_description {
+	unsigned long long mmio_base, mmio_size;
+	unsigned host_cap_policy;
+	char calibration_variant[64];
+};
+int lx_os_snoc_description(struct lx_snoc_description *out); /* 0, or errno; untouched on failure */
 /* a file the driver asks for by the name Linux has for it, in place: 0, or an errno (ENOENT) */
 int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
 /* the processor that runs the radio's firmware: started, and up when this returns; 0 or an errno */
@@ -81,8 +94,12 @@ void	 lx_os_net_input(const unsigned char *frame, unsigned long length);	/* an E
 int	 lx_os_irq_msi(unsigned long long *address, unsigned *data);	/* where and what: 1, or 0 (no interrupts) */
 int	 lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument);	/* masked to begin with; 0 or an errno */
 void	 lx_os_irq_enable(unsigned vector);
-void	 lx_os_irq_disable(unsigned vector);			/* returns when its function is not running */
-void	 lx_os_irq_detach_all(void);				/* returns when no function is running */
+/* External callers wait for active callbacks; queued pre-disable work is
+ * canceled even across re-enable. From the IRQ worker itself these calls cannot
+ * wait for their own callback: callback-owned memory must remain live until it
+ * returns. A concurrent enable after drainage is a new caller-owned operation. */
+void	 lx_os_irq_disable(unsigned vector);
+void	 lx_os_irq_detach_all(void);
 unsigned long long lx_os_irq_count(unsigned vector);		/* how many have arrived */
 
 /* ---- the station: scanning and joining, for whoever asks the kernel (board/sta.h) ---- */
@@ -98,6 +115,10 @@ void	 lx_os_station_lost(int error);				/* the network joined is gone by itself 
  * is not up).
  */
 int	 lx_start(void);
+/* Linked-object identity, independent of the requested build setting. Old objects
+ * without this export resolve to NONE in XNU and cannot prepare/start a radio. */
+enum { LX_BACKEND_NONE = 0, LX_BACKEND_ATH10K = 10, LX_BACKEND_ATH11K = 11 };
+unsigned lx_backend_id(void);
 void	 lx_stop(void);
 int	 lx_transmit(const unsigned char *frame, unsigned long length);
 /* before lx_start(), if the kernel wants it early: take the memory the radio will be shown. 0, or an errno. */

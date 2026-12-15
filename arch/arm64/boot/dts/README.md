@@ -11,7 +11,17 @@ A device is described by data, in two files of its package:
 `arch/arm64/boot/dts/_template/README.md` is the form of a package's README, which `tools/boards.py new` copies
 into a new package.
 
+`haptic-spmi { }` describes a PMI8998 motor separately from the I2C `haptic { }`
+backend. `peripheral` alone permits identification; buffer playback requires all
+of `misc-peripheral`, `trim-register`, `wave-period-us`, `vmax-mv` and eight
+`effect` samples from this board's stock DT. No overdrive samples are accepted.
+
 ## The format
+
+`usb-qusb2 { }` describes SDM845 QUSB2 v2 tuning, the primary factory trim
+fuse and three PMIC supply PPIDs/voltages. Intermediate-state startup only
+observes these supplies: it never replaces unknown resident-loader RPMh votes.
+Cold clocks or missing/not-ready/wrong-voltage supplies remain unsupported.
 
 Both files are written as a device tree source is: the syntax of the phone's Android tree, the one a
 porter reads all day, so a value can be carried over as it is written there. Only a small part of
@@ -123,6 +133,16 @@ millivolts, and the RF VRM clock name. `bt=-1` inspects first; `bt=1` powers and
 unambiguous. Vendor power nodes without a UART link require manual association; clock votes and
 resource names still need checking against the clock/power drivers. See the template for every key.
 
+Passive WCN3990 SNOC data uses **`wifi-snoc { }`**, not the existing `wifi { }` radio-model 0
+(WCN6750). The SoC section describes the MMIO window, all twelve wired level-high CE interrupt
+INTIDs, SMMU stream and RF clock. The board section supplies five regulator voltage ranges,
+calibration variant and host-capability policy. **`remoteproc-memory { }`** in the board describes
+the WLAN MSA, RMTFS, ADSP, MPSS and MBA placements. Validation checks ranges and overlap; it does
+not reserve memory, establish secure ownership or authorize mapping, firmware loading, power,
+IRQ attachment or network registration. Neither a complete description nor boot arguments grant
+radio or independent audio startup readiness. Both readiness predicates remain false; see
+[the WCN3990 prerequisite notes](../../../../Documentation/wifi-wcn3990-beryllium.md).
+
 A WCN6750 wired as redwood's has a driver of its own (feature `bluetooth-wcn6750`, `drivers/board/bt_wcn6750.c`): its
 pins, clock votes and supplies are that phone's, so the board names only where its UART is, `bt-wcn6750 { }` with the
 serial engine and its QUP wrapper; the clock controller, the pins and RPMh are the SoC file's.
@@ -183,3 +203,11 @@ small example to copy; each step is one place:
 
 A key that a feature needs is a change the packages have to follow: say so in the pull request, so
 that the `devices` branch gets it at the same time.
+
+## Passive SDM845 SLIMbus description
+
+The optional SDM845 `slimbus { }` board node describes NGD 1 (`ngd`), its
+message DMA controller (`bam`) and zero-based QMI `instance`. It is passive:
+it does not enable ADSP, codec setup, DMA or microphone/speaker routes.
+`adsp_slim=1` explicitly requests an ACTIVE/read-identities/INACTIVE probe only
+after a separately qualified ADSP and APR startup. POCO ADSP is still disabled.

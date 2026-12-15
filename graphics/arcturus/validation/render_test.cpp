@@ -49,6 +49,11 @@ namespace arcturus::engine::drawstats {
 extern std::atomic<uint64_t> builtBy[8], staticOverlap;   // (render.cpp: the static groups set, and registers both in one and elsewhere)
 }  // namespace arcturus::engine::drawstats
 
+namespace arcturus::engine {
+// Internal pass appender: inspect the actual deduplicated packets, not just the fake's final draw.
+bool appendDeduped(pm4::Stream&, const pm4::Stream&, CommandBuffer::RegShadow&);
+}
+
 namespace {
 struct Rig {
     Rig() {
@@ -5672,6 +5677,127 @@ TEST(an_indirect_draw_reads_its_arguments_when_it_runs) {
     CHECK(bad->error().find("at a multiple of 4") != std::string::npos);
 }
 
+// The indirect packet changes VFD offsets without type-4 writes. The shadow must not suppress the next direct
+// draw's restoration. Use the same program, table and sysmem pass throughout; the non-deduplicated twin is the oracle.
+TEST(indirect_draw_register_shadow_restores_direct_offsets) {
+    using namespace a6xx;
+    for (bool dedup : {false, true}) {
+        Rig r;
+        auto t = target(r);
+        RenderPass pass;
+        pass.color0 = t.get();
+        Program p = handProgram();
+        std::string why;
+        auto args = newBuffer(*r.gpu, 64, &why);
+        CHECK(args != nullptr);
+        if (!args) return;
+        const uint32_t params[] = {3, 1, 9, 2};
+        memcpy(args->contents(), params, sizeof(params));
+        Draw direct = wholeDraw(3), indirect = direct;
+        indirect.indirect = args.get();
+        render::Options o;
+        o.dedupRegs = dedup;
+        o.gmem = false;
+        Encoded resources(r, p, pass, direct, o);
+        CHECK(resources.ok);
+        if (!resources.ok) return;
+        pm4::Stream stream;
+        auto* cpu = static_cast<uint8_t*>(resources.table->contents());
+        CHECK(render::encodeBegin(stream, pass, resources.table->gpuAddress(), cpu, &why, o));
+        CommandBuffer::RegShadow shadow;
+        for (const Draw* d : {&direct, &indirect, &direct}) {
+            pm4::Stream body;
+            CHECK(render::encodeInPass(body, p, pass, *d, Bindings{}, Bindings{}, resources.vsProgram->gpuAddress(),
+                                      resources.fsProgram->gpuAddress(), resources.table->gpuAddress(), cpu, &why, o, nullptr, false));
+            if (dedup) appendDeduped(stream, body, shadow);
+            else {
+                const auto& w = body.words();
+                for (size_t i = 0; i < w.size();) {
+                    const auto h = pm4::decode(w[i]);
+                    if (h.kind == pm4::Header::kRegisters) stream.registers(h.reg, &w[i + 1], h.count);
+                    else stream.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
+                    i += 1 + h.count;
+                }
+            }
+        }
+        render::encodeEnd(stream, pass, resources.table->gpuAddress(), o);
+        uint32_t offsets[2] = {~0u, ~0u}, restored[2] = {};
+        uint32_t draws = 0, indirects = 0;
+        const auto& w = stream.words();
+        for (size_t i = 0; i < w.size();) {
+            const auto h = pm4::decode(w[i]);
+            CHECK(h.kind != pm4::Header::kBad);
+            CHECK(i + 1 + h.count <= w.size());
+            if (i + 1 + h.count > w.size()) break;
+            if (h.kind == pm4::Header::kRegisters) {
+                const uint32_t regs[] = {REG_A6XX_VFD_INDEX_OFFSET, REG_A6XX_VFD_INSTANCE_START_OFFSET};
+                for (unsigned k = 0; k < 2; k++) {
+                    if (regs[k] >= h.reg && regs[k] < h.reg + h.count) {
+                        offsets[k] = w[i + 1 + regs[k] - h.reg];
+                        if (indirects) restored[k]++;
+                    }
+                }
+            } else if (h.opcode == CP_DRAW_INDIRECT_MULTI) {
+                CHECK_EQ(indirects++, 0u);
+                // This fixture's runtime parameters; the fake below independently interprets the packet/address.
+                offsets[0] = params[2];
+                offsets[1] = params[3];
+                draws++;
+            } else if (h.opcode == CP_DRAW_INDX_OFFSET) {
+                CHECK_EQ(offsets[0], 0u);
+                CHECK_EQ(offsets[1], 0u);
+                draws++;
+            }
+            i += 1 + h.count;
+        }
+        std::printf("       dedup=%u: draws=%u indirect=%u restoration writes=(%u,%u), final offsets=(%u,%u)\n",
+                    unsigned(dedup), draws, indirects, restored[0], restored[1], offsets[0], offsets[1]);
+        CHECK_EQ(draws, 3u);
+        CHECK_EQ(indirects, 1u);
+        CHECK(restored[0] > 0);
+        CHECK(restored[1] > 0);
+        Raw raw(r);
+        CHECK_EQ(raw.submit(w), 0);
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        CHECK_EQ(s.draws, 3u);
+        CHECK_EQ(s.passes, 1u);
+        CHECK_EQ(s.lastDraw.vertexIndexOffset, 0u);
+    }
+}
+
+// A packet that invalidates the shadow inside an appended stream also invalidates its entry-time program match.
+// Otherwise a following shader preload and HLSQ invalidate are lost even though register state was forgotten.
+TEST(program_shadow_invalidated_inside_appended_stream) {
+    using namespace a6xx;
+    pm4::Stream body, seed, out;
+    const uint32_t load[] = {
+        (ST6_SHADER << CP_LOAD_STATE6_0_STATE_TYPE__SHIFT) |
+        (SB6_VS_SHADER << CP_LOAD_STATE6_0_STATE_BLOCK__SHIFT), 0, 0
+    };
+    const uint32_t invalidate = 1;
+    seed.registers(REG_A6XX_HLSQ_INVALIDATE_CMD, &invalidate, 1);
+    seed.packet(CP_LOAD_STATE6_GEOM, load, 3);
+    CommandBuffer::RegShadow shadow;
+    appendDeduped(out, seed, shadow);
+    // An indirect draw is a production shadow-invalidating packet. Its payload is not executed in this packet test.
+    body.packet(CP_DRAW_INDIRECT_MULTI, nullptr, 0);
+    body.registers(REG_A6XX_HLSQ_INVALIDATE_CMD, &invalidate, 1);
+    body.packet(CP_LOAD_STATE6_GEOM, load, 3);
+    pm4::Stream after;
+    CHECK(appendDeduped(after, body, shadow));
+    unsigned invalidates = 0, preloads = 0;
+    const auto& words = after.words();
+    for (size_t at = 0; at < words.size();) {
+        const auto h = pm4::decode(words[at]);
+        if (h.kind == pm4::Header::kRegisters && h.reg == REG_A6XX_HLSQ_INVALIDATE_CMD) invalidates++;
+        if (h.kind != pm4::Header::kRegisters && h.opcode == CP_LOAD_STATE6_GEOM) preloads++;
+        at += 1 + h.count;
+    }
+    CHECK_EQ(invalidates, 1u);
+    CHECK_EQ(preloads, 1u);
+}
+
 // A parallel render encoder's sub-encoders record into command buffers of their own and are appended in the order they
 // were made: append(other) takes OTHER's packets, uses and kept objects as if recorded here. The twin is the order: A
 // (3 vertices) then B (6) leaves B's draw last, B then A leaves A's. An error OTHER ended in is the parent's.
@@ -7109,6 +7235,39 @@ TEST(a_multisample_pass_plans_its_samples_depth_and_stencil_in_gmem) {
     std::string w;
     CHECK(!render::gmemPlan(c, &p, &w));
     CHECK(w.find("resolve") != std::string::npos);
+}
+
+TEST(a630_depth_stencil_and_colour_shares_use_one_chip_geometry) {
+    Rig r;
+    auto ms = msTarget(r);
+    auto msd = msDepth(r);
+    auto out = target(r);
+    if (ms == nullptr || msd == nullptr || out == nullptr) return;
+    const RenderPass pass = msPass(*ms, *msd, *out);
+    const uint32_t previous = a6xx::activeChipId();
+    // Planning only: the fake's backing GMEM remains A635-sized and no A630
+    // command stream is submitted to it. Both geometries share the same oracle.
+    for (uint32_t chip : {a6xx::kChipIdA630, a6xx::kChipId}) {
+        a6xx::setActiveChipId(chip);
+        render::GmemPlan p;
+        CHECK(render::gmemPlan(pass, &p, nullptr));
+        const uint32_t top = a6xx::gmemCcuColorOffset();
+        const auto share = [top](uint32_t before) {
+            return uint32_t(uint64_t(top) * before / 36u) & ~0x3fffu;
+        };
+        CHECK_EQ(p.base[0], 0u);
+        CHECK_EQ(p.room[0], share(16));
+        CHECK_EQ(p.depthBase, share(16));
+        CHECK_EQ(p.depthRoom, share(32) - share(16));
+        CHECK_EQ(p.stencilBase, share(32));
+        CHECK_EQ(p.stencilRoom, share(36) - share(32));
+        CHECK(p.base[0] + p.room[0] <= p.depthBase);
+        CHECK(p.depthBase + p.depthRoom <= p.stencilBase);
+        CHECK(p.stencilBase + p.stencilRoom <= top);
+        const uint64_t pixels = uint64_t(p.binW) * p.binH;
+        CHECK(pixels * 16 <= p.room[0] && pixels * 16 <= p.depthRoom && pixels * 4 <= p.stencilRoom);
+    }
+    a6xx::setActiveChipId(previous);
 }
 
 // Through the command buffer: the pass in tiles (whatever its draws: a multisample pass always is), the colour, the depth

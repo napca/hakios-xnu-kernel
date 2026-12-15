@@ -260,9 +260,11 @@ class Tree(unittest.TestCase):
         self.assertEqual(on['hakios'], set(k.symbols), 'hakios: every symbol')
         self.assertNotIn('VIRTIO_BLK', on['phone'])
         self.assertNotIn('ADRENO_A6XX', on['qemu'])
+        self.assertNotIn('USB_DWC3_SDM845', on['qemu'])
         self.assertIn('VIRTIO_INPUT', on['qemu'])
         self.assertIn('QCOM_UFS', on['bringup'])
         self.assertNotIn('WIFI_WCN6750', on['bringup'])
+        self.assertNotIn('USB_DWC3_SDM845', on['bringup'])
         self.assertNotIn('QCOM_QRTR', on['bringup'], 'no driver of the common ones needs QRTR')
 
 

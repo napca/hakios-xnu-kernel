@@ -57,6 +57,196 @@ diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
  		OSKextLoadedKextSummary * summary;
  
  		summary = gLoadedKextSummaries->summaries + i;
+diff --git a/osfmk/mach/task.defs b/osfmk/mach/task.defs
+--- a/osfmk/mach/task.defs
++++ b/osfmk/mach/task.defs
+@@ -629,4 +629,21 @@ routine task_register_hardened_exception_handler(
+ 
+ 
+ /* vim: set ft=c : */
++
++/* hakios: private server stubs for the pre-register3 OOL-array ABI.
++ * Dispatch at the old IDs is opt-in (task_ports_legacy=1). Let MIG validate
++ * descriptors, redundant counts, NDR and sizes rather than hand parsing.
++ */
++#if KERNEL_SERVER
++routine hakios_mach_ports_register_legacy(
++        target_task : task_t;
++        init_port_set : mach_port_array_t = ^array[] of mach_port_t);
++routine hakios_mach_ports_lookup_legacy(
++        target_task : task_t;
++    out init_port_set : mach_port_array_t = ^array[] of mach_port_t);
++#else
++skip;
++skip;
++#endif
++
+ 
+diff --git a/osfmk/kern/ipc_tt.c b/osfmk/kern/ipc_tt.c
+--- a/osfmk/kern/ipc_tt.c
++++ b/osfmk/kern/ipc_tt.c
+@@ -126,6 +126,9 @@ extern struct proc* current_proc(void);
+ /* bootarg to create lightweight corpse for thread identity lockdown */
+ TUNABLE(bool, thid_should_crash, "thid_should_crash", true);
+ 
++/* Older userspace's self-installed exception handler; host/other tasks and
++ * only-one-exception-port hardening remain enforced. Default off. */
++static TUNABLE(bool, self_exception_legacy, "self_exception_legacy", false);
+ /*
+  * Entitlement to disallow setting the exception port of task/thread unless you
+  * are being debugged or are setting up the hardened task exception handler
+@@ -2233,6 +2236,53 @@ _kernelrpc_mach_ports_register3(
+ 	return KERN_SUCCESS;
+ }
+ 
++/* hakios: old MIG array ownership is consumed only on success. Preserve all
++ * current register3 task/right validation; errors leave the request intact for
++ * ipc_kmsg_destroy(). The array allocation is from IPC's typed port heap.
++ */
++kern_return_t
++hakios_mach_ports_register_legacy(task_t task, mach_port_array_t ports,
++    mach_msg_type_number_t count)
++{
++	ipc_port_t padded[TASK_PORT_REGISTER_MAX] = { IP_NULL };
++	kern_return_t kr;
++
++	if (count > TASK_PORT_REGISTER_MAX || (count != 0 && ports == NULL)) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	for (mach_msg_type_number_t i = 0; i < count; i++) {
++		padded[i] = ports[i].port;
++	}
++	kr = _kernelrpc_mach_ports_register3(task, padded[0], padded[1], padded[2]);
++	if (kr == KERN_SUCCESS && ports != NULL) {
++		mach_port_array_free(ports, count);
++	}
++	return kr;
++}
++
++kern_return_t
++hakios_mach_ports_lookup_legacy(task_t task, mach_port_array_t *ports,
++    mach_msg_type_number_t *count)
++{
++	mach_port_array_t array;
++	kern_return_t kr;
++
++	*ports = NULL;
++	*count = 0;
++	array = mach_port_array_alloc(TASK_PORT_REGISTER_MAX, Z_WAITOK);
++	if (array == NULL) {
++		return KERN_RESOURCE_SHORTAGE;
++	}
++	kr = _kernelrpc_mach_ports_lookup3(task, &array[0].port, &array[1].port, &array[2].port);
++	if (kr != KERN_SUCCESS) {
++		mach_port_array_free(array, TASK_PORT_REGISTER_MAX);
++		return kr;
++	}
++	*ports = array;
++	*count = TASK_PORT_REGISTER_MAX;
++	return KERN_SUCCESS;
++}
++
+ /*
+  *	Routine:	mach_ports_lookup [kernel call]
+  *	Purpose:
+@@ -3885,6 +3935,17 @@ exception_is_identity_protected(const ipc_port_t new_port, int new_behavior,
+ {
+ 	ipc_space_policy_t policy = {};
+ 
++	/* No host/foreign task opt-out, no mask/right/flavor validation bypass.
++	 * set_exception_behavior_allowed checked only-one-exception-port first.
++	 * Strip modifier bits only to classify the behavior, as the modern path.
++	 */
++	int legacy_behavior = new_behavior & ~MACH_EXCEPTION_MASK;
++	if (self_exception_legacy && excepting_task != TASK_NULL &&
++	    excepting_task == current_task() &&
++	    (legacy_behavior == EXCEPTION_DEFAULT || legacy_behavior == EXCEPTION_STATE_IDENTITY)) {
++		return true;
++	}
++
+ 	/* excepting_task is NULL if we are setting a host exception port. */
+ 	if (excepting_task) {
+ 		policy = ipc_policy_for_task(excepting_task);
+diff --git a/osfmk/kern/ipc_kobject.c b/osfmk/kern/ipc_kobject.c
+--- a/osfmk/kern/ipc_kobject.c
++++ b/osfmk/kern/ipc_kobject.c
+@@ -142,6 +142,23 @@
+ 
+ #include <security/mac_mach_internal.h>
+ 
++#include <pexpert/pexpert.h>
++/* Lookup's request is identical across ABIs: choose its reply ABI explicitly
++ * for a whole legacy-userland diagnostic boot. Default remains register3.
++ */
++static uint32_t hakios_task_ports_legacy;
++__startup_func
++static void
++hakios_task_ports_init(void)
++{
++	(void)PE_parse_boot_argn("task_ports_legacy", &hakios_task_ports_legacy,
++	    sizeof(hakios_task_ports_legacy));
++}
++STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, hakios_task_ports_init);
++
++extern void loader_log_line(const char *line);
++static uint32_t hakios_task_ports_log_count;
++
+ extern char *proc_name_address(void *p);
+ struct proc;
+ extern int proc_pid(struct proc *p);
+@@ -480,6 +487,20 @@ ipc_kobject_server_internal(
+ 	/* Find corresponding mig_hash entry, if any */
+ 	ptr = find_mig_hash_entry(request_msgh_id);
+ 
++	int original_kobjidx __unused = ptr ? ptr->kobjidx : KOBJ_IDX_NOT_SET;
++	if (request_msgh_id == 3466 || request_msgh_id == 3467) {
++		ptr = NULL; /* private generated stubs, never public RPCs */
++	} else if (hakios_task_ports_legacy &&
++	    ((request_msgh_id == 3403 &&
++	    (req_hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) &&
++	    ((mach_msg_base_t *)req_hdr)->body.msgh_descriptor_count == 1) ||
++	    request_msgh_id == 3404)) {
++		/* Keep original request/reply IDs and original policy-filter index.
++		 * Only select MIG's independently generated legacy wire validator.
++		 */
++		ptr = find_mig_hash_entry(request_msgh_id == 3403 ? 3466 : 3467);
++	}
++
+ 	/* Get the reply_size. */
+ 	if (ptr == (mig_hash_t *)0) {
+ 		reply_size = sizeof(mig_reply_error_t);
+@@ -559,7 +580,7 @@ ipc_kobject_server_internal(
+ 
+ 	/* Check if the kobject call should be filtered */
+ #if CONFIG_MACF
+-	int idx = ptr->kobjidx;
++	int idx = original_kobjidx;
+ 	uint8_t *filter_mask = task_get_mach_kobj_filter_mask(curtask);
+ 
+ 	/* Check kobject mig filter mask, if exists. */
+@@ -588,6 +619,22 @@ ipc_kobject_server_internal(
+ 
+ 	kern_return_t reply_status = ipc_kobject_reply_status(reply);
+ 
++	if (hakios_task_ports_legacy &&
++	    (request_msgh_id == 3403 || request_msgh_id == 3404) &&
++	    os_atomic_inc_orig(&hakios_task_ports_log_count, relaxed) < 32) {
++		char line[160];
++		snprintf(line, sizeof(line),
++		    "task-ports: pid=%d rpc=%d legacy=%d desc=%u size=%u result=%d\n",
++		    curproc ? proc_pid(curproc) : -1,
++		    request_msgh_id, ptr->num != request_msgh_id,
++		    (req_hdr->msgh_bits & MACH_MSGH_BITS_COMPLEX) ?
++		    ((mach_msg_base_t *)req_hdr)->body.msgh_descriptor_count : 0,
++		    req_hdr->msgh_size, reply_status);
++		loader_log_line(line);
++		/* Native oops snapshots msgbuf, not the separate loader buffer. */
++		printf("%s", line);
++	}
++
+ 	if (reply_status == MIG_NO_REPLY) {
+ 		/*
+ 		 *	The server function will send a reply message
 diff --git a/osfmk/ipc/ipc_kmsg.c b/osfmk/ipc/ipc_kmsg.c
 --- a/osfmk/ipc/ipc_kmsg.c
 +++ b/osfmk/ipc/ipc_kmsg.c
@@ -155,7 +345,41 @@ diff --git a/osfmk/ipc/ipc_policy.c b/osfmk/ipc/ipc_policy.c
  #include <ipc/ipc_service_port.h>
  #include <ipc/port.h>
  
-@@ -2031,6 +2032,28 @@ ipc_sec_policy_configs_validate(void)
+@@ -98,6 +99,14 @@ TUNABLE(bool, enforce_strict_reply, "-enforce_strict_reply", false);
+ /* At-desk toggle for OOL port array restrictions */
+ TUNABLE(bool, ool_port_array_enforced, "ool_port_array_enforced", true);
+ 
++/*
++ * reply_port_bootstrap_enforced=0 permits older userspace's ordinary reply
++ * ports to bootstrap RPCs only. Kobject and service-port defenses stay on.
++ * Default true; diagnostic compatibility switch, not a general IPC opt-out.
++ */
++static TUNABLE(bool, reply_port_bootstrap_enforced, "reply_port_bootstrap_enforced", true);
++static TUNABLE(bool, weak_reply_port_entitlement_enforced, "weak_reply_port_entitlement_enforced", true);
++
+ TUNABLE(bool, cv_notif_port_required_enforced, "cv_notif_port_required_enforced", false);
+ 
+ #pragma mark policy options
+@@ -597,7 +606,8 @@ ipc_validate_local_port(
+ 		}
+ 	} else if (ip_is_bootstrap_port(dest_port)) {
+ 		/* bootstrap port defense */
+-		if (ipc_should_apply_policy(pol, IPC_POLICY_ENHANCED_V2) &&
++		if (reply_port_bootstrap_enforced &&
++		    ipc_should_apply_policy(pol, IPC_POLICY_ENHANCED_V2) &&
+ 		    !ip_is_reply_port(reply_port) &&
+ 		    !ip_is_weak_reply_port(reply_port)) {
+ 			policy_violation = IPC_SEC_POLICY_REQUIRE_REPLY_PORT_SEMANTICS_BOOTSTRAP_PORT;
+@@ -1833,5 +1843,8 @@ static bool
+ ipc_sec_policy_should_apply_weak_reply_port(void)
+ {
++	if (!weak_reply_port_entitlement_enforced) {
++		return false;
++	}
+ #if XNU_TARGET_OS_OSX && CONFIG_CSR
+ 	/* Apply policy if SIP is enabled */
+ 	return SIP_is_enabled();
+@@ -2031,6 +2044,28 @@ ipc_sec_policy_configs_validate(void)
  STARTUP(TUNABLES, STARTUP_RANK_LAST, ipc_sec_policy_configs_validate);
  #endif /* DEVELOPMENT || DEBUG */
  
@@ -221,7 +445,7 @@ diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1262,10 +1262,33 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+@@ -1262,10 +1262,35 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
  		char buf[EARLY_PANIC_BUFLEN];
  		vsnprintf(buf, EARLY_PANIC_BUFLEN, panic_format_str, *panic_args);
  		paniclog_append_noflush("panic: %s\n", buf);
@@ -247,6 +471,8 @@ diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 +		va_copy(ap, *panic_args);
 +		vsnprintf(rbuf, sizeof(rbuf), panic_format_str, ap);
 +		va_end(ap);
++		extern void loader_panic_capture(const char *);
++		loader_panic_capture(rbuf);
 +		loader_log_line("\n== PANIC: ");
 +		loader_log_line(rbuf);
 +		loader_log_line(" ==\n");

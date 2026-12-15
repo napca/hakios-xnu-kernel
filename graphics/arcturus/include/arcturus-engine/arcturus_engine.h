@@ -585,6 +585,8 @@ unsigned arcturus_engine_cb_binned_passes(arcturus_engine_cb *cb);
 /* tiled rendering (render::Options::gmem) for CB's passes from now on, on by default; and of what CB holds, the passes
  * drawn in GMEM and their tiles, and pass I's tiles as profiled (0: in sysmem, -1 past them) */
 void arcturus_engine_cb_set_gmem(arcturus_engine_cb *cb, int on);
+/* Diagnostic: zero emits full per-draw register/program state instead of deduplicating it. Default enabled. */
+void arcturus_engine_cb_set_dedup_regs(arcturus_engine_cb *cb, int on);
 /* GMEM's refinements turned off (CommandBuffer::setGmemOff's bits: 1 whole area, 2 every attachment, 4 fetch barrier) */
 void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb *cb, unsigned bits);
 /* GMEM or sysmem for each of CB's passes by what such passes cost the queue before (CommandBuffer::setGmemTuned) */

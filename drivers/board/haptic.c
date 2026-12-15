@@ -88,7 +88,8 @@ extern void HakiosHapticsGone(void);
 
 static vm_offset_t tlmm;
 static uint32_t level;
-static bool broken, released, leaving;
+static bool broken, released;
+static _Atomic bool leaving;
 static uint32_t tap_gain;                       /* haptic_tap_gain=: every tap's gain, 0 for gain_for()'s */
 static unsigned tap_waveform = 1;               /* the waveform a tap plays: 1, or with tap_gain the shortest */
 
@@ -96,6 +97,7 @@ static unsigned tap_waveform = 1;               /* the waveform a tap plays: 1, 
 HAKIOS_DEFINE_SAY(!leaving && ml_get_interrupts_enabled())
 
 #include "mmio.h"
+#include "spmi.h"
 #include "time.h"
 
 #define wait_ms(ms)             hakios_wait_ms((ms), leaving)   /* (spun on the way out) */
@@ -993,15 +995,303 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/* ---- PMI8998 SPMI haptics (0x3c0, type 0x15 subtype 0x9, beryllium) --------------------------------- */
+
+#define HAP_REG_EN_CTL1         0x46u
+#define HAP_REG_EN_CTL2         0x48u
+#define HAP_REG_CFG1            0x4cu
+#define HAP_REG_CFG2            0x4du
+#define HAP_REG_SEL             0x4eu
+#define HAP_REG_LRA_AUTO_RES    0x4fu
+#define HAP_REG_VMAX_CFG        0x51u
+#define HAP_REG_ILIM_CFG        0x52u
+#define HAP_REG_SC_DEB          0x53u
+#define HAP_REG_RATE_CFG1       0x54u
+#define HAP_REG_RATE_CFG2       0x55u
+#define HAP_REG_BRAKE           0x5cu
+#define HAP_REG_REPEAT          0x5eu
+#define HAP_REG_SAMPLE          0x60u
+#define HAP_REG_PLAY            0x70u
+#define HAP_REG_STATUS          0x0au
+#define HAP_REG_SEC_ACCESS      0xd0u
+#define HAP_REG_TEST2           0xe3u
+
+static vm_offset_t spmi_hap_write, spmi_hap_read;
+static bool spmi_hap_broken;
+
+static bool
+spmi_hap_put(uint8_t reg, uint8_t val)
+{
+	const char *err;
+	if (spmi_hap_write == 0) return false;
+	hakios_spmi_lock();
+	/* Quiesce can run between any two transfers of a tap. Once it starts,
+	 * permit only the two motor-stop writes, checked under the bus lock. */
+	if (leaving && (val != 0 || (reg != HAP_REG_PLAY && reg != HAP_REG_EN_CTL1))) {
+		hakios_spmi_unlock();
+		return false;
+	}
+	err = reg > HAP_REG_SEC_ACCESS ? hakios_spmi_write(spmi_hap_write, HAP_REG_SEC_ACCESS, 0xa5) : NULL;
+	if (err == NULL) err = hakios_spmi_write(spmi_hap_write, reg, val);
+	hakios_spmi_unlock();
+	if (err != NULL) {
+		spmi_hap_broken = true;
+		say("haptic: spmi write %#x=%#x failed (%s)\n", reg, val, err);
+		return false;
+	}
+	return true;
+}
+
+/* Preserve reserved bits; secure unlock and update share one bus lock. */
+static bool
+spmi_hap_update(uint8_t reg, uint8_t mask, uint8_t val)
+{
+	uint8_t old = 0, check = 0;
+	const char *err;
+	if (!spmi_hap_read || !spmi_hap_write) return false;
+	hakios_spmi_lock();
+	if (leaving) {
+		hakios_spmi_unlock();
+		return false;
+	}
+	err = hakios_spmi_read(spmi_hap_read, reg, &old, 1);
+	val = (old & ~mask) | (val & mask);
+	if (err == NULL && reg > HAP_REG_SEC_ACCESS)
+		err = hakios_spmi_write(spmi_hap_write, HAP_REG_SEC_ACCESS, 0xa5);
+	if (err == NULL) err = hakios_spmi_write(spmi_hap_write, reg, val);
+	if (err == NULL) err = hakios_spmi_read(spmi_hap_read, reg, &check, 1);
+	hakios_spmi_unlock();
+	if (err != NULL || check != val) {
+		spmi_hap_broken = true;
+		say("haptic: spmi update %#x failed (%s, wanted %#x read %#x)\n", reg, err ? err : "readback", val, check);
+		return false;
+	}
+	return true;
+}
+
+static bool
+spmi_hap_status(uint8_t *status)
+{
+	const char *err;
+	hakios_spmi_lock();
+	err = hakios_spmi_read(spmi_hap_read, HAP_REG_STATUS, status, 1);
+	hakios_spmi_unlock();
+	if (err != NULL || (*status & 8)) {
+		spmi_hap_broken = true;
+		say("haptic: spmi fault status %#x (%s)\n", *status, err ? err : "short circuit");
+		return false;
+	}
+	return true;
+}
+
+static bool
+spmi_hap_config(uint8_t trim)
+{
+	const struct hakios_board *b = hakios_board();
+	unsigned rate = b->haptic_spmi.wave_period_us / 5;
+	unsigned error = (trim & 15) * 7;
+	if (!rate || b->haptic_spmi.vmax_mv < 116 || b->haptic_spmi.vmax_mv > 2812) return false;
+	rate = rate * ((trim & 0x80) ? 1000 - error : 1000 + error) / 1000;
+	/* Stock buffer/QWD/high-Z opt1/cal4. Auto-res stays OFF for the
+	 * short buffer pattern (downstream lra-auto-mode), not zxd-eop/direct. */
+	if (!spmi_hap_put(HAP_REG_PLAY, 0) ||
+	    !spmi_hap_update(HAP_REG_EN_CTL1, 0x80, 0) ||
+	    !spmi_hap_update(HAP_REG_TEST2, 0x80, 0) ||
+	    !spmi_hap_update(HAP_REG_CFG1, 1, 0) ||
+	    !spmi_hap_update(HAP_REG_LRA_AUTO_RES, 0x7f, 0x24) ||
+	    !spmi_hap_update(HAP_REG_SEL, 0x30, 0x10) ||
+	    !spmi_hap_update(HAP_REG_VMAX_CFG, 0x7e, ((b->haptic_spmi.vmax_mv + 58) / 116) << 1) ||
+	    !spmi_hap_update(HAP_REG_ILIM_CFG, 1, 1) ||
+	    !spmi_hap_update(HAP_REG_SC_DEB, 7, 1) ||
+	    !spmi_hap_update(HAP_REG_CFG2, 1, 0) ||
+	    !spmi_hap_update(HAP_REG_RATE_CFG1, 0xff, rate & 255) ||
+	    !spmi_hap_update(HAP_REG_RATE_CFG2, 15, rate >> 8) ||
+	    !spmi_hap_update(HAP_REG_EN_CTL2, 1, 1) ||
+	    !spmi_hap_update(HAP_REG_BRAKE, 0xff, 0xff) ||
+	    !spmi_hap_update(HAP_REG_REPEAT, 0x73, 0)) return false;
+	for (unsigned i = 0; i < 8; i++) {
+		if (b->haptic_spmi.effect[i] & 0x41 ||
+		    !spmi_hap_update(HAP_REG_SAMPLE + i, 0xff, b->haptic_spmi.effect[i])) return false;
+	}
+	say("haptic: spmi buffer configured: rate %u trim %#x, %u mV, no overdrive\n", rate, trim, b->haptic_spmi.vmax_mv);
+	return true;
+}
+
+static void
+spmi_hap_tap(uint32_t ms)
+{
+	uint8_t status = 0;
+	if (leaving || spmi_hap_broken || ms == 0) return;
+	if (ms > 80) ms = 80;
+	if (!spmi_hap_status(&status) ||
+	    !spmi_hap_update(HAP_REG_TEST2, 0x80, 0) ||
+	    !spmi_hap_update(HAP_REG_EN_CTL1, 0x80, 0x80) || !spmi_hap_put(HAP_REG_PLAY, 0x80u)) {
+		/* A partial start must not leave the motor enabled. */
+		(void)spmi_hap_put(HAP_REG_PLAY, 0x00u);
+		(void)spmi_hap_put(HAP_REG_EN_CTL1, 0x00u);
+		return;
+	}
+	for (uint32_t elapsed = 0; elapsed < ms && !leaving; elapsed += 4) {
+		wait_ms(ms - elapsed < 4 ? ms - elapsed : 4);
+		if (!spmi_hap_status(&status)) break;
+	}
+	(void)spmi_hap_put(HAP_REG_PLAY, 0x00u);
+	(void)spmi_hap_put(HAP_REG_EN_CTL1, 0x00u);
+	say("haptic: spmi bounded buffer playback ended (status %#x, fault %u)\n", status, spmi_hap_broken);
+}
+
+/* Publish the same PCM sink as the AW backend, but only after SPMI setup.
+ * The writer only accumulates PCM; all motor I/O stays on this worker. */
+static bool
+spmi_hap_endpoint(void)
+{
+	int major = cdevsw_add(-1, &haptic_cdevsw);
+	if (major < 0) return false;
+	if (devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL,
+	    0666, "hakios-haptic") == NULL) {
+		(void)cdevsw_remove(major, &haptic_cdevsw);
+		return false;
+	}
+	HakiosHapticsReady();
+	say("haptic: spmi: Darwin actuator PCM endpoint ready\n");
+	return true;
+}
+
+static void
+spmi_haptic_thread(__unused void *parameter, __unused wait_result_t wr)
+{
+	struct hakios_spmi arb;
+	uint16_t peripheral = hakios_board()->haptic_spmi.peripheral;
+	uint32_t chan = UINT32_MAX;
+
+	if (!hakios_spmi_map(&arb)) {
+		say("haptic: spmi: no arbiter\n");
+		thread_terminate(current_thread());
+		return;
+	}
+	for (uint32_t n = 0; n < arb.channels; n++) {
+		uint32_t map = hakios_spmi_channel_map(&arb, n);
+		if (map != 0 && SPMI_ID_OF(map) == peripheral &&
+		    (level < 3 || hakios_spmi_channel_owner(&arb, n) == arb.system)) {
+			chan = n;
+			break;
+		}
+	}
+	if (chan == UINT32_MAX) {
+		say("haptic: spmi: peripheral %#x absent\n", peripheral);
+		thread_terminate(current_thread());
+		return;
+	}
+	uint8_t identity[2] = { 0, 0 };
+	const char *err;
+	hakios_spmi_lock();
+	err = hakios_spmi_read(hakios_spmi_observer(&arb, chan), 0x04, identity, 2);
+	hakios_spmi_unlock();
+	if (err != NULL || identity[0] != 0x15u || identity[1] != 0x09u) {
+		say("haptic: spmi: peripheral %#x unexpected identity (%#x %#x, %s)\n",
+		    peripheral, identity[0], identity[1], err ? err : "ok");
+		thread_terminate(current_thread());
+		return;
+	}
+	spmi_hap_read = hakios_spmi_observer(&arb, chan);
+	if (level < 3) goto finished;
+	__atomic_store_n(&spmi_hap_write, hakios_spmi_map_write(&arb, chan), __ATOMIC_RELEASE);
+	if (spmi_hap_write == 0) {
+		say("haptic: spmi: cannot map write channel %u\n", chan);
+		thread_terminate(current_thread());
+		return;
+	}
+	say("haptic: spmi: PMI8998 haptics %#x ch %u ready (level %u)\n", peripheral, chan, level);
+	if (level >= 3) {
+		uint8_t trim = 0;
+		bool found_trim = false;
+		for (uint32_t n = 0; n < arb.channels; n++) {
+			uint32_t map = hakios_spmi_channel_map(&arb, n);
+			if (map == 0 || SPMI_ID_OF(map) != hakios_board()->haptic_spmi.misc_peripheral) continue;
+			hakios_spmi_lock();
+			err = hakios_spmi_read(hakios_spmi_observer(&arb, n), hakios_board()->haptic_spmi.trim_register, &trim, 1);
+			hakios_spmi_unlock();
+			found_trim = err == NULL;
+			break;
+		}
+		if (!found_trim || !spmi_hap_config(trim)) goto done;
+	}
+	if (level >= 4) {
+		spmi_hap_tap(80);
+		if (spmi_hap_broken) goto done;
+		say("haptic: spmi: test tap done\n");
+	}
+	if (level == 5) {
+		uint64_t last_seen = 0;
+		if (leaving || !spmi_hap_endpoint()) goto done;
+		while (!leaving && !spmi_hap_broken) {
+			uint64_t at = __atomic_load_n(&onset_us, __ATOMIC_ACQUIRE);
+			/* One bounded tap per waveform, not per PCM write. */
+			if (at != 0 && at != last_seen && now_us() - at < ACTIVE_US) {
+				last_seen = at;
+				spmi_hap_tap(50);
+				taps++;
+			}
+			wait_ms(4);
+		}
+	}
+done:
+	if (level >= 3) {
+		(void)spmi_hap_put(HAP_REG_PLAY, 0);
+		(void)spmi_hap_put(HAP_REG_EN_CTL1, 0);
+	}
+	if (level == 5) HakiosHapticsGone();
+finished:
+	thread_terminate(current_thread());
+}
+
 void
 hakios_haptic_init(void)
 {
 	thread_t thread;
+	uint32_t identify = 0;
+	if (hakios_board() == NULL) return;
+
+	/* An observer read is not motor enable. Never borrow the AW86927 path's
+	 * write operations or Dipper's 3100mV calibration for this peripheral. */
+	if (PE_parse_boot_argn("haptic_identify", &identify, sizeof(identify)) && identify == 1) {
+		struct hakios_spmi arb;
+		uint16_t peripheral = hakios_board()->haptic_spmi.peripheral;
+		if (peripheral == 0 || peripheral > 0xfff || !hakios_spmi_map(&arb)) {
+			say("haptic: SPMI identification unavailable (board resource or mapping)\n");
+			return;
+		}
+		for (uint32_t n = 0; n < arb.channels; n++) {
+			uint32_t map = hakios_spmi_channel_map(&arb, n);
+			if (map != 0 && SPMI_ID_OF(map) == peripheral) {
+				uint8_t identity[2] = { 0, 0 };
+				const char *error;
+				hakios_spmi_lock();
+				error = hakios_spmi_read(hakios_spmi_observer(&arb, n), 0x04, identity, 2);
+				hakios_spmi_unlock();
+				if (error != NULL) say("haptic: SPMI identification failed: %s\n", error);
+				else say("haptic: SPMI peripheral %#x channel %u type %#x subtype %#x; read-only, playback unavailable\n",
+				    peripheral, n, identity[0], identity[1]);
+				return;
+			}
+		}
+		say("haptic: SPMI peripheral %#x absent from arbiter map\n", peripheral);
+		return;
+	}
 
 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	if (level > 5) {
+		level = 5;
+	}
 	if (!hakios_board_has(HAKIOS_HAS_HAPTIC_AW86927)) {
+		if (hakios_board()->haptic_spmi.peripheral != 0) {
+			if (kernel_thread_start(spmi_haptic_thread, NULL, &thread) == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			}
+			return;
+		}
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
 		say("haptic: disabled: this board's board.dts lists no \"haptic-aw86927\"\n");
 		level = 0;
@@ -1043,8 +1333,18 @@ hakios_haptic_init(void)
 void
 hakios_haptic_quiesce(void)
 {
+	leaving = true;
+	vm_offset_t channel = __atomic_load_n(&spmi_hap_write, __ATOMIC_ACQUIRE);
+	if (channel != 0) {
+		/* loader_return has stopped every other CPU. A stopped CPU may
+		 * own the bus spinlock. Both stop registers are unprotected. */
+		const char *play = hakios_spmi_write(channel, HAP_REG_PLAY, 0);
+		const char *enable = hakios_spmi_write(channel, HAP_REG_EN_CTL1, 0);
+		if (play || enable) {
+			say("haptic: spmi shutdown failed (%s)\n", play ? play : enable);
+		}
+	}
 	if (released && tlmm != 0) {
-		leaving = true;
 		reset_pin(false);
 		if (level == 5) {
 			say("haptic: at the run's end: %u taps and %u vibrations played (%u cut at %u ms), from %llu frames Darwin "

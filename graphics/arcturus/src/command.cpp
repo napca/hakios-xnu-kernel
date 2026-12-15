@@ -804,9 +804,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
 }
 
 namespace {
-// the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
+// A630/A635 have two SP cores; the chip-dependent fiber count comes from a6xx.hpp.
 constexpr uint32_t kSpCores = 2;
-constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
 }  // namespace
 
 std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
@@ -815,7 +814,7 @@ std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave
     if (privatePerFiber_[l] < bytes) {
         uint32_t perFiber = 512;
         while (perFiber < bytes) perFiber *= 2;
-        const uint64_t perSp = (uint64_t(perFiber) * kFibersPerSp + 4095) & ~uint64_t(4095);
+        const uint64_t perSp = (uint64_t(perFiber) * a6xx::fibersPerSp() + 4095) & ~uint64_t(4095);
         std::shared_ptr<Buffer> b = newBuffer(gpu_, perSp * kSpCores, why);
         if (b == nullptr) return nullptr;
         private_[l].push_back(std::move(b));
@@ -824,7 +823,7 @@ std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave
     const uint32_t perFiber = privatePerFiber_[l];
     out->address = private_[l].back()->gpuAddress();
     out->perFiber = perFiber;
-    out->perSp = uint32_t((uint64_t(perFiber) * kFibersPerSp + 4095) & ~uint64_t(4095));
+    out->perSp = uint32_t((uint64_t(perFiber) * a6xx::fibersPerSp() + 4095) & ~uint64_t(4095));
     out->perWave = perWave;
     return private_[l].back();
 }

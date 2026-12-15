@@ -15,6 +15,7 @@
 	// ddr-rpmh        memory bandwidth votes through RPMh (ddr=); needs rpmh { } in the SoC file
 	// battery-uefi    the battery as the firmware reports it to the loader (battery=1); needs uefi-charger in
 	// loader { }
+	// battery-pmi8998 read-only PMI8998 fuel gauge and SMB2 charger status (battery=1); needs spmi { } in the SoC file
 	// buttons-pmic    power and volume keys on the PMIC through the SPMI arbiter (buttons=1); needs buttons { },
 	// and spmi { } in the SoC file
 	// adsp            the audio DSP: sound, and the battery manager behind it (adsp=1); needs adsp { }
@@ -24,7 +25,7 @@
 	// gpu-a660        an Adreno of the A660 family (642, 642L, 643, 660 ...) behind a GMU (gpu=1); needs gpu { }
 	// and these, each a driver of one part wired the way one phone has it -- list one only if your phone
 	// has that part on the same pins and bus (drivers/board/board.h, Documentation/drivers.md):
-	// touch-goodix, touch-ft3658u, touch-ft5x06, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c,
+	// touch-goodix, touch-ft3658u, touch-ft5x06, touch-novatek, speaker-aw88261, haptic-aw86927, imu-lsm6dso, imu-bmi160, torch-pm8350c, torch-pmi8998,
 	// camera-sm7325, wifi-wcn6750, mic-wcd938x, modem-sm7325, bluetooth-wcn-uart, bluetooth-wcn6750
 	// Documentation/features.md has what each needs written down first; tools/boards.py status NAME says it for
 	// this board.
@@ -70,6 +71,16 @@
 		//                              // rtc@6000 of the PM8150 / PM8250 / PM8998 before it (0x060), on the slave its
 		//                              // PMIC is (qcom,pmk8350@0: 0)
 		// name = "the PMK8350's RTC";  // for the log
+	// };
+
+	// Optional PMI8998 motor; all playback values must come from this board's stock DT.
+	// haptic-spmi {
+		// peripheral = <0x3c0>;       // PMI8998 haptics: slave 3, base 0xc000; identity-only without fields below
+		// misc-peripheral = <0x209>;  // stock misc phandle: slave 2, base 0x0900
+		// trim-register = <0xf3>;     // signed RC-clock trim error
+		// wave-period-us = <4878>;   // copy your board's calibrated stock period
+		// vmax-mv = <2812>;          // stock motor maximum, never borrow another board's
+		// effect = <0x3e 0x3e 0xbe 0xa0 0 0 0 0>; // eight stock samples, no overdrive
 	// };
 
 	// The port's own partition on the phone's storage: the one partition the kernel may write (ufs_write=1),
@@ -209,21 +220,31 @@
 		//                              // all the other way). Check it on the phone: sensors=2 says each orientation
 	// };
 
-	// The flashlight, for the feature "torch-pm8350c": the PM8350C's flash LED module and that PMIC's
+	// The flashlight, for "torch-pm8350c" or "torch-pmi8998" (one only): the flash LED module and the PMIC's
 	// temperature alarm, each as SPMI slave << 8 | the high byte of its registers.
 	// torch {
 		// flash = <0x2ee>;             // qcom,flash_led@ee00 (qcom,pm8350c-flash-led) under qcom,pm8350c@2
 		// alarm = <0x20a>;             // qcom,temp-alarm@a00 of the same PMIC
 	// };
 
+	// SDM845 only: passive SLIMbus data. adsp_slim=1 with qualified adsp=1
+	// selects the ADSP master, votes ACTIVE, reads identities, then INACTIVE.
+	// slimbus {
+		// ngd = <0x171c0000>;
+		// bam = <0x17184000>;
+		// instance = <0>;
+	// };
+
 	// The audio DSP, for the feature "adsp".
 	// adsp {
 		// firmware = "fw-audio-NAME";  // the root's directory with this phone's adsp.mdt and adsp.bNN (signed for
 		//                              // the phone: take them from its own firmware partition)
+		// rpmh-xo;                    // SDM845 only: shared active-state RPMH_CXO_CLK proxy vote; no sleep/wake votes
 		// memory = <0x86700000>;       // where the DSP's reserved memory is: the reserved-memory node that the
 		//                              // memory-region of the node with qcom,firmware-name = "adsp" points at
 		// memory-size = <0x03000000>;  // how much of the DSP's reserved memory the image may take: the size of the
 		//                              // reserved-memory node the DSP's memory-region points at
+		// proxy-power = "none";       // SDM845 PAS has no LCX/LMX proxy votes; otherwise "lcx-lmx"
 		// charge-counter-divisor = <100>; // 100 when the battery manager counts charge in 1/100 uAh (a gauge that is
 		//                              // not a BQ: Linux's qti_battery_charger.c); left out: in uAh
 	// };
@@ -250,6 +271,39 @@
 		// default-speed = <4>;         // which of them to run at, counted from 1
 		// alt-model = "Adreno 643";    // qcom,gpu-models: another name for the parts with the speed bins
 		// alt-bins = <0xac 0xbe>;      // ... listed here
+		//
+		// An Adreno 630 (the SDM845's, chip-id 0x060300xx) keeps registers where the A660 family has none: its
+		// places in GCC and in the GPU clock controller, and the GPU's own SMMU. Give them from the phone's clock
+		// drivers (gcc-sdm845.c, gpucc-sdm845.c, its debugcc) and sdm845.dtsi's adreno_smmu; whatever is left out
+		// is read from the SM7325's places, where this chip's clock controller does not answer
+		// a630-pll-vote = <0x52004>;      // gcc_gpu_gpll0_div_clk_src: the 300 MHz tap the GPU clock controller
+		// a630-pll-vote-bit = <16>;       // divides (gcc-sdm845.c)
+		// a630-ddrss-gpu-axi-cbcr = <0x44038>; // gcc_ddrss_gpu_axi_clk
+		// a630-gcc-debug-mux = <0x62000>; // GCC's debug multiplexer, the frequency counter's input
+		// a630-gcc-debug-div = <0x62004>; // ... its divider
+		// a630-gcc-debug-cbcr = <0x62008>; // ... and its clock
+		// a630-smmu-size = <0x10000>;     // the GPU's own SMMU
+		// a630-gpucc-pll0-mode = <0x0000>;         // the GPU clock controller (gpucc@5090000 of the SDM845): ...
+		// a630-gpucc-pll1-mode = <0x0100>;
+		// a630-gpucc-cxo-aon-cbcr = <0x1004>;
+		// a630-gpucc-gx-sw-reset = <0x1008>;
+		// a630-gpucc-gx-gdscr = <0x100c>;
+		// a630-gpucc-gx-gmu-cbcr = <0x1064>;
+		// a630-gpucc-cx-gdscr = <0x106c>;
+		// a630-gpucc-ahb-cbcr = <0x1078>;
+		// a630-gpucc-cx-gmu-cbcr = <0x1098>;
+		// a630-gpucc-cxo-cbcr = <0x109c>;
+		// a630-gpucc-gmu-rcgr = <0x1120>;
+		// a630-gpucc-cb-cbcr = <0x1170>;
+		// a630-gpucc-hub-aon-cbcr = <0x1178>;
+		// a630-gpucc-hub-rcgr = <0x117c>;
+		// a630-gpucc-hub-cx-int-cbcr = <0x1204>;
+		// a630-gpucc-cx-hw-ctrl = <0x1540>;
+		// a630-gpucc-gx-domain-misc = <0x158c>;
+		// a630-gpucc-smmu-vote-cbcr = <0x5000>;    // ... and its debug mux, ...-debug-mux, ...-div and ...-cbcr
+		// a630-gpucc-debug-mux = <0x1568>;
+		// a630-gpucc-debug-div = <0x156c>;
+		// a630-gpucc-debug-cbcr = <0x1570>;
 	// };
 
 	// The Wi-Fi radio, for the driver's layer in the kernel (board/lx.c). Left out: a WCN6750, no pool.
@@ -267,6 +321,34 @@
 		// board-data = "bdwlan.elf";   // optional: the file of the radio's board data that the phone's Android loads
 		//                              // (vendor/firmware or the modem partition: bdwlan*, bd_*.elf); board.bin if not said
 		// regdb = "regdb_oem.bin";    // optional: its regulatory database, likewise; regdb.bin if not said
+	// };
+
+	// Passive WCN3990 SNOC policy: pair with soc.dtsi's wifi-snoc and all remoteproc-memory placements.
+	// NOT a feature, reservation or startup permission. The independent radio/audio readiness predicates
+	// stay false until ownership, allocator exclusions, power/clock, firmware, DMA/IRQs and teardown are audited.
+	// This does not reinterpret wifi.radio-model = 0 (WCN6750), and cannot coexist with wifi { }.
+	// wifi-snoc {
+		// supplies = "ldoa5", "ldoa7", "ldoa17", "ldoa25", "ldoa23"; // five distinct RPMh names: cx-mx, xo, rfa, ch0, ch1
+		// supply-min-uv = <800000 1800000 1304000 3300000 3300000>; // exact microvolts; no rounding to mV
+		// supply-max-uv = <800000 1800000 1304000 3312000 3312000>; // inclusive upper bounds, same order
+		// calibration-variant = "vendor_board"; // ath10k board-data variant from this board's reference tree
+		// host-cap-policy = "skip";    // "standard", "skip" or "8bit"; do not infer from model or another board
+	// };
+
+	// Passive remoteproc placements from the board's reserved-memory tree, not allocator exclusions or
+	// secure ownership. All five nonzero page-aligned ranges must be disjoint, without 64-bit wrap.
+	// The illustrative numbers below are not defaults for other boards. No mapping/loading is performed.
+	// remoteproc-memory {
+		// wlan-msa = <0x8e300000>;      // WLAN firmware's shared MSA region
+		// wlan-msa-size = <0x100000>;
+		// rmtfs = <0xf6301000>;         // modem remote filesystem region
+		// rmtfs-size = <0x200000>;
+		// adsp = <0x8c500000>;          // audio DSP firmware region
+		// adsp-size = <0x1e00000>;
+		// mpss = <0x8e400000>;          // modem firmware region
+		// mpss-size = <0x7800000>;
+		// mba = <0x96900000>;           // modem boot authenticator region
+		// mba-size = <0x200000>;
 	// };
 
 	// What Darwin's interface is told of the screen (components/statusbar/inject_statusbar.c). Only for a phone whose
@@ -328,6 +410,17 @@
 	// A WCN6750's Bluetooth wired as redwood has it (feature "bluetooth-wcn6750", drivers/board/bt_wcn6750.c): the
 	// pins, clock votes and supplies are that phone's, so only a phone wired the same way lists it; the clock
 	// controller, the pins and RPMh are the SoC file's. bt=2 hands the controller to Darwin.
+	// usb-qusb2 {
+		// supply-ppid = <0x140 0x14b 0x157>; // PM8998 SID1 L1/L12/L24; verify on your board
+		// supply-mv = <880 1800 3088>; // exact observed-ready supply admission, no votes
+		// impedance = <8>;
+		// hstx-trim = <4>;
+		// preemphasis = <1>;
+		// half-bit = <1>;
+		// trim-fuse = <0x7841e8>;
+		// trim-shift = <25>;
+	// };
+
 	// bt-wcn6750 {
 		// serial-engine = <0x0099c000>; // the UART's serial engine (qupv3_se7_4uart, qcom,qup_uart@99c000)
 		// wrapper = <0x009c0000>;       // that engine's QUP wrapper (qupv3_0, qcom,wrapper-core)

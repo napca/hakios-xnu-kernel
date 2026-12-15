@@ -55,8 +55,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT / 'arch/arm64/boot'))
+sys.path.insert(0, str(ROOT / 'boot/opencore'))
 import boards  # noqa: E402  (arch/arm64/boot/dts/NAME/board.dts)
 import defconfig  # noqa: E402  (arch/arm64/configs)
+from Library.OcBootImageLib import ImageError, validate_identity  # noqa: E402
 
 PAYLOAD_MAGIC = 0x50554E58      # "XNUP" (arch/arm64/boot/mkpayload.py)
 IDENTITY_MAGIC = b'IDNT'        # an identity blob (mkidentity.py --blob)
@@ -204,9 +206,18 @@ def device_tree_of_ipsw(path, model, into):
 def identity_blob(path, model=None):
     """An identity for the payload: a blob as it is, or one made from an iPhone's device tree (mkidentity.py --blob) --
     the device tree itself, its IM4P, or the IPSW it is in."""
+    # Share the OpenCore packaging boundary's loader-format checks. Magic alone
+    # cannot distinguish a complete compact identity from a truncated header.
+    def checked(data):
+        try:
+            validate_identity(data)
+        except ImageError as error:
+            die(f'{path}: {error}')
+        return data
+
     data = Path(path).read_bytes()
     if data[:4] == IDENTITY_MAGIC:
-        return data
+        return checked(data)
     with tempfile.TemporaryDirectory() as work:
         if zipfile.is_zipfile(path):
             path = device_tree_of_ipsw(path, model, work)
@@ -215,7 +226,7 @@ def identity_blob(path, model=None):
                               capture_output=True, text=True)
         if done.returncode != 0:
             die(f'{path}: no identity made of it: {(done.stderr or done.stdout).strip()}')
-        return out.read_bytes()
+        return checked(out.read_bytes())
 
 
 def sha256(data):

@@ -115,12 +115,48 @@ answered(void)
 	CHECK(bt_qca_answered(BT_QCA_NO_EITHER, 243, 0), "one segment: answered");
 }
 
+/* The public 32-bit size contract includes the top of the range. No buffers
+ * that large are needed to check counts or reject out-of-range indices. */
+static void
+segment_bounds(void)
+{
+	for (uint32_t delta = 0; delta < 512; delta++) {
+		uint32_t size = UINT32_MAX - delta;
+		CHECK(bt_qca_segments(size) == ((uint64_t)size + 242) / 243, "count does not wrap for %u", size);
+	}
+	for (unsigned mode = 0; mode <= 3; mode++) {
+		CHECK(!bt_qca_answered(mode, 0, 0), "empty file has no answered segment");
+		CHECK(!bt_qca_answered(mode, 243, 1) && !bt_qca_answered(mode, 243, UINT32_MAX), "invalid indices are not answered");
+		CHECK(bt_qca_answered(mode, UINT32_MAX, bt_qca_segments(UINT32_MAX) - 1), "last segment still answered");
+	}
+	memset(command, 0xa5, sizeof(command));
+	CHECK(bt_qca_segment(command, sizeof(command), file, 1000, UINT32_MAX) == 0, "huge index rejected before offset arithmetic");
+	CHECK(command[0] == 0xa5, "rejected segment leaves command alone");
+}
+
+static void
+segment_null(void)
+{
+	CHECK(bt_qca_segment(NULL, sizeof(command), file, 1, 0) == 0, "null output rejected");
+	memset(command, 0xa5, sizeof(command));
+	CHECK(bt_qca_segment(command, sizeof(command), NULL, 1, 0) == 0, "null firmware rejected");
+	CHECK(command[0] == 0xa5, "no partial command for null firmware");
+}
+
 /* what an answer says: taken, refused, or no answer to a segment */
 static void
 answers(void)
 {
-	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x00 }, 6) == 1, "the vendor event, status 0");
-	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x05 }, 6) == -1, "the vendor event, an error");
+	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x04, 0x00 }, 6) == 1, "the vendor download response 0x04, status 0");
+	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x04, 0x05 }, 6) == -1, "the vendor download response, an error");
+	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x1e, 0x00 }, 6) == 0, "the outgoing request type is not a vendor response");
+	CHECK(bt_qca_segment_answer(NULL, 6) == 0, "no event");
+	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 4, 0x00, 0x04, 0x00 }, 6) == 0, "truncated vendor event");
+	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x04, 0x00, 0xaa }, 7) == 0, "extra bytes not a whole H4 event");
+	for (unsigned status = 0; status < 256; status++) {
+		uint8_t event[] = { 4, 0xff, 3, 0, 4, (uint8_t)status };
+		CHECK(bt_qca_segment_answer(event, sizeof(event)) == (status ? -1 : 1), "vendor status %u", status);
+	}
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 4, 1, 0x00, 0xfc, 0x00 }, 7) == 1, "a Command Complete, status 0");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 4, 1, 0x00, 0xfc, 0x0c }, 7) == -1, "a Command Complete, an error");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0xff, 3, 0x00, 0x19, 0x00 }, 6) == 0, "a vendor event of another request");
@@ -135,14 +171,75 @@ answers(void)
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 5, 1, 0x00, 0xfc, 0x00, 0x1e }, 8) == 1, "of the TLV request, status 0");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 5, 1, 0x00, 0xfc, 0x02, 0x1e }, 8) == -1, "of the TLV request, an error");
 	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 5, 1, 0x00, 0xfc, 0x00, 0x19 }, 8) == 0, "of the version's request");
-	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 5, 1, 0x00, 0xfc, 0x00 }, 7) == 1, "one that says more than came: status");
+	CHECK(bt_qca_segment_answer((const uint8_t[]){ 4, 0x0e, 5, 1, 0x00, 0xfc, 0x00 }, 7) == 0, "truncated Command Complete refused");
+}
+
+static void
+nvm_polled(void)
+{
+	uint8_t original[64], expected[64];
+	/* Two tag headers (12 bytes), transport (3) and sleep (1), then an unknown tag (2). */
+	uint32_t n = tlv(file, 2, 42);
+	memset(file + 4, 0, 42);
+	file[4] = 17; file[6] = 3;
+	file[16] = 0xff; file[17] = 0x55; file[18] = 0x0e;
+	file[19] = 27; file[21] = 1; file[31] = 0xff;
+	file[32] = 99; file[34] = 2; file[44] = 0xab; file[45] = 0xcd;
+	memcpy(original, file, n);
+	memcpy(expected, file, n);
+	expected[16] = 0x7f; expected[18] = 0; expected[31] = 0xfe;
+	CHECK(bt_qca_nvm_polled(file, n), "valid NVM edited");
+	CHECK(memcmp(file, expected, n) == 0, "only sleep bits and baud changed; unknown tags preserved");
+	CHECK(bt_qca_nvm_polled(file, n) && memcmp(file, expected, n) == 0, "editing is idempotent");
+	memcpy(file + 4, original, n);
+	file[0] = 4; file[1] = (uint8_t)n; file[2] = file[3] = 0;
+	CHECK(bt_qca_identify(file, n + 4).kind == BT_QCA_NVM, "single-NVM combined envelope identified");
+	CHECK(bt_qca_nvm_polled(file, n + 4) && memcmp(file + 4, expected, n) == 0, "wrapped tags edited");
+	memcpy(file + 4, original, n);
+	uint32_t fm = tlv(file + 4 + n, 3, 19);
+	file[1] = (uint8_t)(n + fm);
+	uint8_t saved_fm[23];
+	memcpy(saved_fm, file + 4 + n, fm);
+	CHECK(bt_qca_identify(file, n + fm + 4).kind == BT_QCA_NVM, "Bluetooth/FM combined envelope identified");
+	CHECK(bt_qca_nvm_polled(file, n + fm + 4), "combined NVM edited");
+	CHECK(!memcmp(file + 4, expected, n) && !memcmp(file + 4 + n, saved_fm, fm), "only Bluetooth tags edited, FM preserved");
+	file[4 + n] = 2;
+	CHECK(!bt_qca_nvm_polled(file, n + fm + 4), "duplicate Bluetooth block refused");
+	file[4 + n] = 3; file[5 + n]++;
+	CHECK(!bt_qca_nvm_polled(file, n + fm + 4), "truncated FM block refused");
+}
+
+static void
+nvm_malformed(void)
+{
+	uint8_t before[64];
+	for (unsigned size = 0; size < 32; size++) {
+		memset(file, 0, 64);
+		tlv(file, 2, 28);
+		file[4] = 17; file[6] = 3; file[16] = 0xff;
+		file[19] = 27; file[21] = 2; /* only one value byte fits */
+		memcpy(before, file, 64);
+		CHECK(!bt_qca_nvm_polled(file, size), "truncated file %u refused", size);
+		CHECK(memcmp(before, file, 64) == 0, "no partial edit at size %u", size);
+	}
+	CHECK(!bt_qca_nvm_polled(file, 32), "tag over declared boundary refused");
+	CHECK(memcmp(before, file, 64) == 0, "valid earlier tag not edited before later error");
+	CHECK(!bt_qca_nvm_polled(NULL, 0), "NULL refused");
+	tlv(file, 2, 12); memset(file + 4, 0, 12); file[4] = 17;
+	CHECK(!bt_qca_nvm_polled(file, 16), "short transport tag refused");
+	file[4] = 27;
+	CHECK(!bt_qca_nvm_polled(file, 16), "empty sleep tag refused");
+	tlv(file, 4, 4); memset(file + 4, 0, 4);
+	CHECK(!bt_qca_nvm_polled(file, 8), "invalid wrapper refused");
 }
 
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "nvm_polled", nvm_polled }, { "nvm_malformed", nvm_malformed },
 		{ "kinds", kinds }, { "segments", segments }, { "answered", answered }, { "answers", answers },
+		{ "segment_bounds", segment_bounds }, { "segment_null", segment_null },
 	};
 
 	if (argc < 2) {

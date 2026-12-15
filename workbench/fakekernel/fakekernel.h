@@ -26,6 +26,7 @@
 
 typedef uintptr_t vm_offset_t;
 typedef uintptr_t vm_size_t;
+typedef uint32_t ppnum_t;
 typedef int kern_return_t;
 typedef int wait_result_t;
 typedef void *event_t;
@@ -111,6 +112,7 @@ typedef int boolean_t;
 #endif
 /* memory of the kernel's map in one piece (vm/vm_kern.h): the host's, aligned; the map and the flags are not looked at */
 #define PAGE_SIZE                       16384
+#define PAGE_SHIFT                      14
 #define PAGE_MASK                       (PAGE_SIZE - 1)
 #define round_page(x)                   (((x) + PAGE_MASK) & ~(vm_offset_t)PAGE_MASK)
 #define KMA_ZERO                        0x1
@@ -148,6 +150,7 @@ wait_result_t thread_block(thread_continue_t continuation);
 void thread_wakeup(void *event);
 kern_return_t kernel_thread_start(thread_continue_t fn, void *arg, thread_t *thread);
 void thread_deallocate(thread_t thread);
+void thread_set_thread_name(thread_t thread, const char *name);
 thread_t current_thread(void);
 kern_return_t clear_wait(thread_t thread, wait_result_t result);   /* a wait that was declared is taken back */
 /*
@@ -288,6 +291,8 @@ int proc_pid(proc_t p);                 /* (fake_pid, whichever process it is) *
 /* (a request's pages, given a kernel address: here they have one already) */
 static inline int buf_map(buf_t bp, caddr_t *io_addr) { *io_addr = (caddr_t)bp->data; return 0; }
 static inline int buf_unmap(buf_t bp) { (void)bp; return 0; }
+static inline int buf_map_range(buf_t bp, caddr_t *io_addr) { return buf_map(bp, io_addr); }
+static inline void buf_unmap_range(buf_t bp) { (void)buf_unmap(bp); }
 struct bdevsw {
 	int (*d_open)(dev_t dev, int flags, int type, proc_t p);
 	int (*d_close)(dev_t dev, int flags, int type, proc_t p);

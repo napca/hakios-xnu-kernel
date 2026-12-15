@@ -1,7 +1,7 @@
 /*
  * The registers of the way to the SoC's other processors: the always-on processor's mailbox and the
  * block the processors ring each other through. Where the two are comes from the SoC file's ipc { }
- * (hakios_board()->ipc.aoss and ipcc). The layouts, once, for the drivers that talk to another
+ * (hakios_board()->ipc.aoss and ipcc/apss). The layouts, once, for the drivers that talk to another
  * processor; what is said through them is each driver's.
  *
  * The mailbox (Linux: drivers/soc/qcom/qcom_aoss.c, "QMP"): a few words of message memory with
@@ -62,5 +62,12 @@ qmp_box_usable(uint32_t box, uint32_t size, uint64_t block)
 #define IPCC_AOP                0u              /* the client that is the always-on processor */
 #define IPCC_GLINK              0u              /* signals: the mailbox, or GLINK */
 #define IPCC_SMP2P              2u              /* ... and SMP2P */
+
+/* SDM845 qcom,sdm845-apss-shared: write one bit, never read/modify/write.
+ * Incoming notifications are GIC interrupts, not IPCC_RECEIVED/CLEAR. */
+#define APSS_IPC                0x0c
+#define APSS_AOP                0u
+#define APSS_ADSP_GLINK         8u
+#define APSS_ADSP_SMP2P         10u
 
 #endif /* HAKIOS_IPC_H */

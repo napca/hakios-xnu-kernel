@@ -41,6 +41,7 @@ import os
 import plistlib
 import re
 import sys
+from bt_job_policy import contain_retries
 
 # Substrings of labels -- and two things to know before adding to this list or believing anything in it.
 #
@@ -306,12 +307,32 @@ if os.environ.get('OSLOG_LEVEL'):
 # (frxncyyy/ios-denniz, heat-20261114), which measured the same loop and would take the job out instead.
 FAIRPLAYD_THROTTLE = 600
 
+# Optional containment for a board whose Bluetooth controller failed bring-up.
+# Do NOT deny the job: audiomxd spins on missing Bluetooth Mach service names.
+# The POCO's extended 2026-12-11 run instead showed a powered-down controller
+# followed by bluetoothd launching about every ten seconds. Space out retries,
+# preserving the real daemon and every service name; this is not a BT driver fix.
+# Leave other boards/default builds unchanged, including working controllers.
+BT_RETRY_SECONDS = os.environ.get('BT_RETRY_SECONDS')
+if BT_RETRY_SECONDS is not None:
+    if (not re.fullmatch(r'[1-9][0-9]*', BT_RETRY_SECONDS) or
+            not 30 <= int(BT_RETRY_SECONDS) <= 3600 or
+            not DARWIN_VERSION or not 26 <= int(DARWIN_VERSION.group(1)) <= 99):
+        sys.exit('BT_RETRY_SECONDS requires Darwin >=26 and an integer from 30 to 3600')
+    BT_RETRY_SECONDS = int(BT_RETRY_SECONDS)
+
 
 def quiet_fairplayd(label, job):
     """fairplayd's job not restarted every ten seconds (above); any other job as it is."""
     if label.startswith('com.apple.fairplayd.'):        # (not com.apple.fairplaydeviceidentityd, a daemon of its own)
         job['KeepAlive'] = False
         job['ThrottleInterval'] = FAIRPLAYD_THROTTLE
+
+
+def quiet_unavailable_bluetooth(label, job):
+    """Opt-in retry spacing, not service removal, fake success or a made-up MAC."""
+    if BT_RETRY_SECONDS is not None and label == 'com.apple.bluetoothd':
+        job.update(contain_retries(job, BT_RETRY_SECONDS))
 
 
 angels = f'{src_root}/System/Library/LaunchAngels'
@@ -353,6 +374,7 @@ for label in labels:
     if 'all' in oslog or label in oslog:
         job.setdefault('EnvironmentVariables', {}).update(STDERR_LOG)
     quiet_fairplayd(label, job)
+    quiet_unavailable_bluetooth(label, job)
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
     program = job.get('Program') or job['ProgramArguments'][0]
@@ -392,6 +414,7 @@ if rest:
         if label in oslog:
             job.setdefault('EnvironmentVariables', {}).update(STDERR_LOG)
         quiet_fairplayd(label, job)
+        quiet_unavailable_bluetooth(label, job)
         with open(f'{dest}/{name}', 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
         count += 1

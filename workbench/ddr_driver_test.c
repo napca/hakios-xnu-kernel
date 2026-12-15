@@ -25,6 +25,8 @@ void hakios_test_wr(vm_offset_t address, uint32_t value) { rsc_model_wr(address,
 
 static unsigned database_maps, locks, unlocks;
 static uint32_t database_at, database_size;
+static bool fail_database_map, fail_rsc_map;
+static unsigned rsc_maps;
 
 vm_offset_t
 ml_io_map_wcomb(vm_offset_t phys, vm_size_t size)
@@ -34,10 +36,16 @@ ml_io_map_wcomb(vm_offset_t phys, vm_size_t size)
 		fprintf(stderr, "MODEL: %#lx bytes mapped at %#lx, which is not the command database\n", (unsigned long)size, (unsigned long)phys);
 	}
 	database_maps++;
-	return (vm_offset_t)&image;
+	return fail_database_map ? 0 : (vm_offset_t)&image;
 }
 
-vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size __unused) { return phys; }
+vm_offset_t
+ml_io_map(vm_offset_t phys, vm_size_t size)
+{
+	rsc_maps++;
+	if (phys != sequencer_at || size != 0x10000) rsc.elsewhere++;
+	return fail_rsc_map ? 0 : phys;
+}
 void hakios_rpmh_lock(void) { locks++; }
 void hakios_rpmh_unlock(void) { unlocks++; }
 /* the CPU frequency driver's own quiet (board/cpufreq.c), asked for before DDR's */
@@ -336,6 +344,199 @@ not_listed_not_asked(void)
 	CHECK(rsc.writes == 0 && rsc.elsewhere == 0 && database_maps == 0, "nothing mapped, read or written");
 }
 
+/* DFS fresh-slot2: BCM auxiliary records and the four nonempty, disabled
+ * commands in active set 0. Keep the generated test board immutable. */
+static struct hakios_board poco;
+static const struct { uint32_t message, address, data; } inherited[] = {
+	{ 0x10108, 0x500a8, 0x60002fb0 }, { 0x10008, 0x5004c, 0x2000029b },
+	{ 0x10008, 0x5006c, 0x2117445d }, { 0x10108, 0x50040, 0x6117445d },
+};
+
+static void
+gfxmem_phone(void)
+{
+	static const struct cmd_db_bcm aux[] = {
+		{ 2000000, 16, 0, 0 }, { 4000000, 64, 1, 0 }, { 1000000, 0, 11, 0 },
+	};
+	static const struct resource buses[] = {
+		{ "MC0", 0x50000, &aux[0], 8 }, { "SH0", 0x5003c, &aux[1], 8 }, { "ACV", 0x5000c, &aux[2], 8 },
+	};
+	phone("phone-cmd", true);
+	poco = *found;
+	poco.name = "beryllium";
+	poco.soc = "sdm845";
+	poco.rpmh.cmd_db = database_at = 0x85fe0000;
+	poco.rpmh.cmd_db_size = database_size = 0x20000;
+	poco.rpmh.rsc = sequencer_at = 0x179e0000;
+	poco.rpmh.tcs_offset = 0xd00;
+	found = &poco;
+	rsc.base = 0x179e0d00;
+	/* Keep the ARC namesake from phone(); replace only the BCM slave. */
+	slave(1, CMD_DB_BCM, buses, 3);
+	for (unsigned i = 0; i < 4; i++) {
+		rsc.message[i] = inherited[i].message;
+		rsc.address[i] = inherited[i].address;
+		rsc.data[i] = inherited[i].data;
+	}
+	/* Neither generic override may change the fixed profile or loader vote. */
+	boot_args = "ddr=3 gpu=1 adreno_speed=4 ddr_vote=7 ddr_rest=0";
+}
+
+static void
+gfxmem_untouched(void)
+{
+	CHECK(!rsc.writes && !rsc.sends && !rsc.triggers, "unexpected writes %u, commands %u, triggers %u",
+	    rsc.writes, rsc.sends, rsc.triggers);
+	for (unsigned i = 0; i < 4; i++) {
+		CHECK(rsc.message[i] == inherited[i].message && rsc.address[i] == inherited[i].address &&
+		    rsc.data[i] == inherited[i].data, "inherited slot %u changed", i);
+	}
+	as_found();
+}
+
+static void
+gfxmem_request(void)
+{
+	static const uint32_t address[] = { 0x50000, 0x5003c, 0x5000c };
+	static const uint32_t peak[] = { 12440, 6220, 8 };
+	hakios_ddr_init(true);
+	CHECK(database_maps == 1 && rsc_maps == 1 && locks == 1 && unlocks == 1, "one mapping each and one lock pair");
+	CHECK(rsc.triggers == 1 && rsc.sends == 3 && rsc.wait_at_trigger == 7, "one three-command request, wait for all");
+	for (unsigned i = 0; i < 3; i++) {
+		/* Commit and valid, zero average, exact peak; no inherited payload bits. */
+		CHECK(rsc.sent[i].message == 0x10108 && rsc.sent[i].address == address[i] &&
+		    rsc.sent[i].data == (0x60000000u | peak[i]), "command %u: %#x %#x <- %#x", i,
+		    rsc.sent[i].message, rsc.sent[i].address, rsc.sent[i].data);
+	}
+	CHECK(rsc.data[3] == inherited[3].data && rsc.address[3] == inherited[3].address, "fourth slot preserved");
+	as_found();
+}
+
+static void
+gfxmem_return(void)
+{
+	hakios_ddr_quiesce();
+	CHECK(cpufreq_quiesced == 1 && rsc.triggers == 2 && rsc.sends == 5 && rsc.wait_at_trigger == 3,
+	    "loader gets just the two bandwidth votes");
+	CHECK(rsc.sent[3].address == 0x50000 && rsc.sent[4].address == 0x5003c &&
+	    rsc.sent[3].data == VOTE(1024) && rsc.sent[4].data == VOTE(1024), "fixed loader vote on MC0 and SH0");
+	CHECK(logged("ddr: memory bandwidth vote 1024 for the loader: done"), "return: %s", log_text);
+	unsigned writes = rsc.writes;
+	hakios_ddr_quiesce();
+	CHECK(rsc.writes == writes && locks == 1 && unlocks == 1, "one return, no lock taken on exit");
+	as_found();
+}
+
+static void
+gfxmem_peak(void)
+{
+	gfxmem_phone();
+	gfxmem_request();
+	CHECK(logged("ddr: beryllium gfx-mem peak MC0 12440 SH0 6220: done"), "peak: %s", log_text);
+	gfxmem_return();
+}
+
+static void
+gfxmem_timeout(void)
+{
+	gfxmem_phone();
+	rsc.deaf = true;
+	gfxmem_request();
+	CHECK(logged("ddr: RPMh: no answer to the request"), "timeout: %s", log_text);
+	rsc.deaf = false; /* a triggered request may have taken effect */
+	gfxmem_return();
+}
+
+static void
+gfxmem_busy(void)
+{
+	gfxmem_phone();
+	rsc.busy = true;
+	hakios_ddr_init(true);
+	CHECK(locks == 1 && unlocks == 1 && logged("ddr: RPMh: the command slots stay busy"), "busy: %s", log_text);
+	rsc.busy = false; /* if exit mistakenly votes, the model will accept it */
+	hakios_ddr_quiesce();
+	gfxmem_untouched();
+}
+
+static void
+gfxmem_invalid_profile(void)
+{
+	gfxmem_phone();
+	hakios_ddr_init(false);
+	const char *args[] = { "ddr=3 adreno_speed=4", "ddr=3 gpu=2 adreno_speed=4", "ddr=3 gpu=1", "ddr=3 gpu=1 adreno_speed=3" };
+	for (unsigned i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+		boot_args = args[i];
+		hakios_ddr_init(true);
+	}
+	boot_args = "ddr=3 gpu=1 adreno_speed=4";
+	struct hakios_board good = poco;
+	for (unsigned bad = 0; bad < 6; bad++) {
+		poco = good;
+		switch (bad) {
+		case 0: poco.name = "phone-cmd"; break;
+		case 1: poco.soc = "sdm855"; break;
+		case 2: poco.rpmh.cmd_db += 0x1000; break;
+		case 3: poco.rpmh.cmd_db_size /= 2; break;
+		case 4: poco.rpmh.rsc += 0x10000; break;
+		case 5: poco.rpmh.tcs_offset += 0x100; break;
+		}
+		hakios_ddr_init(true);
+	}
+	poco = good;
+	hakios_ddr_quiesce();
+	CHECK(!database_maps && !rsc_maps && !locks && !unlocks, "reject mismatched profile before mapping");
+	gfxmem_untouched();
+}
+
+static void
+gfxmem_invalid_database(void)
+{
+	gfxmem_phone();
+	struct cmd_db_entry *entries = (struct cmd_db_entry *)(DB->data + DB->slave[1].header_offset);
+	for (unsigned i = 0; i < 3; i++) {
+		struct cmd_db_entry saved = entries[i];
+		uint8_t *aux = DB->data + DB->slave[1].data_offset + saved.offset;
+		for (unsigned bad = 0; bad < 7; bad++) {
+			uint8_t original[8];
+			memcpy(original, aux, sizeof(original));
+			switch (bad) {
+			case 0: entries[i].id[0] = '?'; break;
+			case 1: entries[i].address += 4; break;
+			case 2: entries[i].length = 7; break;
+			case 3: entries[i].length = 9; break;
+			case 4: aux[0] ^= 1; break; /* unit */
+			case 5: aux[4] ^= 1; break; /* width */
+			case 6: aux[6] ^= 1; break; /* VCD */
+			}
+			hakios_ddr_init(true);
+			CHECK(!rsc_maps && !locks, "BCM %u corruption %u admitted", i, bad);
+			entries[i] = saved;
+			memcpy(aux, original, sizeof(original));
+		}
+	}
+	DB->magic[0] = 0;
+	hakios_ddr_init(true);
+	CHECK(database_maps == 22 && !rsc_maps && !locks && !unlocks, "reject all corrupt databases before RPMh");
+	hakios_ddr_quiesce();
+	gfxmem_untouched();
+}
+
+static void
+gfxmem_map_failure(void)
+{
+	gfxmem_phone();
+	fail_database_map = true;
+	hakios_ddr_init(true);
+	CHECK(database_maps == 1 && !rsc_maps, "missing database mapping stops before RPMh");
+	fail_database_map = false;
+	fail_rsc_map = true;
+	hakios_ddr_init(true);
+	CHECK(database_maps == 2 && rsc_maps == 1 && !locks && !unlocks, "failed RPMh map stops before lock");
+	hakios_ddr_quiesce();
+	gfxmem_untouched();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -343,6 +544,9 @@ main(int argc, char **argv)
 		{ "not_listed_not_asked", not_listed_not_asked }, { "the_most", the_most }, { "given_back", given_back }, { "other_votes", other_votes }, { "rest_too_much", rest_too_much }, { "too_much", too_much },
 		{ "not_asked", not_asked }, { "look_only", look_only }, { "no_answer", no_answer }, { "slots_busy", slots_busy },
 		{ "one_missing", one_missing }, { "no_database", no_database }, { "another_soc", another_soc }, { "not_listed", not_listed },
+		{ "gfxmem_peak", gfxmem_peak }, { "gfxmem_timeout", gfxmem_timeout }, { "gfxmem_busy", gfxmem_busy },
+		{ "gfxmem_invalid_profile", gfxmem_invalid_profile }, { "gfxmem_invalid_database", gfxmem_invalid_database },
+		{ "gfxmem_map_failure", gfxmem_map_failure },
 	};
 
 	if (argc < 2) {

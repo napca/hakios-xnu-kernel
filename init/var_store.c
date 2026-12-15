@@ -25,6 +25,12 @@
  *   var_store stamp PATH    write a line into PATH saying when: a marker for a run
  *   var_store bootok        tell the loader's boot guard that this generation came up
  *
+ * var_store_settings=1 selects two 64-MiB slots at 7 GiB, with a distinct
+ * RDWSET header, keeping preferences/, mobile/Library/Preferences/ and the two
+ * SpringBoard icon-layout plists. Other SpringBoard state is not included.
+ * It does not silently resize or migrate a legacy full-volume store. Geometry
+ * must fit BOTH slots, and unknown/legacy nonzero headers are never overwritten.
+ *
  * Nobody has to remember to save. `watch` registers with the kernel (kern.hakios.var_save), and
  * on the orderly way back to the loader -- the run's time up, or "xl stop" -- the kernel asks it
  * for the volume and waits, bounded, before it goes (bsd/dev/board/ufs.c,
@@ -63,8 +69,12 @@ static unsigned changed_under;          /* files that were another by the time t
 
 #define BLOCK           4096
 #define BUFFER          (4u << 20)              /* the loader's own buffer: one request a write */
-#define STORE_AT        8589934592LL            /* darwin's block 2097152: past the cryptexes, with room to spare */
-#define SLOT_BYTES      0x80000000LL            /* 2 GiB a slot, two slots */
+#define STORE_AT        (settings_only ? (7LL << 30) : (8LL << 30)) /* compact settings never overlap legacy slots */
+#define FULL_SLOT_BYTES 0x80000000LL            /* existing full-volume format: never resize implicitly */
+#define SETTINGS_SLOT_BYTES (64LL << 20)        /* explicit settings-only format */
+static uint64_t slot_bytes = FULL_SLOT_BYTES;
+#define SLOT_BYTES      slot_bytes
+static int settings_only;
 #define SLOTS           2
 #define DEVICE          "/dev/rufs_darwin"
 #define STATE_AT        8566865920LL            /* darwin's block 2091520: the boot state (common/flash/bundlefmt.py) */
@@ -213,7 +223,7 @@ launchservices_settle(void)
 
 enum { ENT_DIR = 1, ENT_FILE = 2, ENT_SYMLINK = 3, ENT_HARDLINK = 4, ENT_DIRTIME = 5 };
 
-#define HEAD_MAGIC      "RDWVAR\0"
+#define HEAD_MAGIC      (settings_only ? "RDWSET\0" : "RDWVAR\0")
 #define HEAD_VERSION    1
 
 struct head {
@@ -468,6 +478,26 @@ head_checksum(const struct head *h)
 /* ---- the store, as a stream of bytes in one slot ---- */
 
 static int fd = -1;
+
+/* Never let a first save destroy a good header only to discover, much later,
+ * that the second slot is beyond the device. Keep the legacy 12-GiB layout
+ * unchanged; the compact format is an explicit opt-in, not a migration. */
+static int
+store_geometry(void)
+{
+	uint64_t blocks = 0;
+	uint32_t block_size = 0;
+	if (mini_syscall(54 /* SYS_ioctl */, fd, 0x40086419 /* DKIOCGETBLOCKCOUNT */, (long)&blocks, 0, 0, 0) != 0 ||
+	    mini_syscall(54, fd, 0x40046418 /* DKIOCGETBLOCKSIZE */, (long)&block_size, 0, 0, 0) != 0 ||
+	    block_size < 512 || block_size > BLOCK || (block_size & (block_size - 1)) != 0 ||
+	    blocks > ~(uint64_t)0 / block_size ||
+	    blocks * block_size < (uint64_t)STORE_AT + SLOTS * SLOT_BYTES) {
+		printf("var_store: device geometry unavailable or too small for both %llu-byte slots; no store access\n",
+		    (unsigned long long)SLOT_BYTES);
+		return 0;
+	}
+	return 1;
+}
 static uint8_t *buffer;
 static uint8_t *already;                /* what the slot holds there now, to not write it again */
 static uint64_t skipped_blocks, written_blocks;
@@ -522,6 +552,22 @@ device_read(off_t where, void *data, uint64_t n)
 		p += got;
 		where += got;
 		n -= (uint64_t)got;
+	}
+	return 1;
+}
+
+static int
+settings_writable(void)
+{
+	uint8_t block[BLOCK];
+	if (!settings_only) return 1;
+	for (int slot = 0; slot < SLOTS; slot++) {
+		if (!device_read(slot_at(slot), block, BLOCK)) return 0;
+		if (memcmp(block, HEAD_MAGIC, 8) == 0) continue;
+		for (unsigned i = 0; i < BLOCK; i++) if (block[i] != 0) {
+			printf("var_store: compact slot %d contains unknown/legacy data; not overwritten\n", slot);
+			return 0;
+		}
 	}
 	return 1;
 }
@@ -739,6 +785,26 @@ static uint64_t skipped_kinds, skipped_big;
 static int
 is_skipped(const char *relative)
 {
+	if (settings_only) {
+		static const char *const roots[] = { "preferences", "mobile/Library/Preferences", NULL };
+		/* iOS keeps icon placement outside Preferences. Keep only these files,
+		 * not lockout journals, caches, widget timelines or other SpringBoard state. */
+		static const char *const files[] = {
+			"mobile/Library/SpringBoard/IconState.plist",
+			"mobile/Library/SpringBoard/DesiredIconState.plist", NULL
+		};
+		if (relative[0] == 0) return 0;
+		for (unsigned i = 0; roots[i]; i++) {
+			size_t a = strlen(relative), b = strlen(roots[i]);
+			if ((a <= b && strncmp(relative, roots[i], a) == 0 && (a == b || roots[i][a] == '/')) ||
+			    (a > b && strncmp(relative, roots[i], b) == 0 && relative[b] == '/')) return 0;
+		}
+		for (unsigned i = 0; files[i]; i++) {
+			size_t a = strlen(relative), b = strlen(files[i]);
+			if (a <= b && strncmp(relative, files[i], a) == 0 && (a == b || files[i][a] == '/')) return 0;
+		}
+		return 1;
+	}
 	for (int i = 0; SKIP[i] != NULL; i++) {
 		if (strcmp(relative, SKIP[i]) == 0) {
 			return 1;
@@ -1156,6 +1222,7 @@ pack_tree(const char *relative)
 	size_t base = strlen(path), rbase = strlen(relative);
 	int dir_fd, ok = 1;
 
+	if (settings_only && is_skipped(relative)) return 1;
 	if (lstat(path, &st) != 0) {
 		return 1;
 	}
@@ -1421,6 +1488,8 @@ unpack_one(int make)
 	}
 	relative[e.pathlen] = 0;
 	int check = verifying && e.kind == ENT_FILE;
+	/* Apply the compact allowlist before opening anything for verification. */
+	if (settings_only && is_skipped(relative)) { make = 0; check = 0; }
 	if (check && !whole_path(relative, e.pathlen)) {
 		check = 0;
 	}
@@ -1892,7 +1961,7 @@ save_once(void)
 		printf("var_store: %s: %s\n", DEVICE, strerror(errno));
 		return 0;
 	}
-	ok = claim() && save();
+	ok = store_geometry() && claim() && settings_writable() && save();
 	release();
 	close(fd);
 	fd = -1;
@@ -1976,6 +2045,7 @@ watch(int seconds)
 		    strerror(errno));
 		return 0;
 	}
+	if (!store_geometry()) { close(fd); fd = -1; return 0; }
 	{
 		/* (the newest archive read through now, at the start, and not within the 20 s the end of the run gives a save) */
 		struct head h;
@@ -2009,7 +2079,7 @@ watch(int seconds)
 		gettimeofday(&tv, NULL);
 		if (!said_ok && (uint64_t)tv.tv_sec - started >= BOOTOK_AFTER) {
 			said_ok = 1;
-			(void)bootok();
+			if (!settings_only) (void)bootok(); /* settings cannot update the boot-bundle state */
 		}
 
 		if (sysctl_int("kern.hakios.var_save", &state) == 0 && state == VAR_SAVE_WANTED) {
@@ -2102,8 +2172,10 @@ main(int argc, char **argv, char **envp)
 
 	(void)envp;
 	crc_init();
+	settings_only = boot_arg_is("var_store_settings", "1");
+	slot_bytes = settings_only ? SETTINGS_SLOT_BYTES : FULL_SLOT_BYTES;
 	if (strcmp(what, "bootok") == 0) {
-		return bootok() ? 0 : 1;
+		return !settings_only && bootok() ? 0 : 1;
 	}
 	if (strcmp(what, "stamp") == 0) {
 		return stamp(argc > 2 ? argv[2] : "/private/var/hakios-stamp") ? 0 : 1;
@@ -2211,15 +2283,16 @@ main(int argc, char **argv, char **envp)
 		    strerror(errno));
 		return 1;
 	}
+	if (!store_geometry()) { close(fd); fd = -1; return 1; }
 	if (strcmp(what, "save") == 0) {
-		ok = claim() && save();
+		ok = claim() && settings_writable() && save();
 		release();
 	} else if (strcmp(what, "load") == 0) {
 		ok = load();
 	} else if (strcmp(what, "verify") == 0) {
 		ok = verify();
 	} else if (strcmp(what, "erase") == 0) {
-		ok = claim() && erase();        /* a write like any other: the claim first */
+		ok = claim() && settings_writable() && erase(); /* a write like any other: the claim first */
 		release();
 	} else {
 		show();

@@ -44,6 +44,10 @@ typedef size_t vm_size_t;
 typedef unsigned gfp_t;
 typedef uint64_t dma_addr_t;
 typedef int bus_dmasync_op_t;
+#define BUS_DMASYNC_PREREAD 1
+#define BUS_DMASYNC_POSTREAD 2
+#define BUS_DMASYNC_PREWRITE 4
+#define BUS_DMASYNC_POSTWRITE 8
 enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE, DMA_NONE };
 
 typedef struct { volatile int counter; } atomic_t;
@@ -138,6 +142,8 @@ struct sk_buff {
 	struct skb_shared_info *shinfo;
 	unsigned truesize, len;
 	uint8_t *head, *data, *tail, *end;
+	unsigned ip_summed, data_len, priority;
+	_Alignas(8) uint8_t cb[96];
 };
 static inline void skb_reset_tail_pointer(struct sk_buff *skb) { skb->tail = skb->data; }
 static inline void skb_reserve(struct sk_buff *skb, int length) { skb->data += length; skb->tail += length; }
@@ -161,7 +167,11 @@ struct dmi_system_id {
  */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wincompatible-pointer-types-discards-qualifiers"
+#else
 #pragma GCC diagnostic ignored "-Wdiscarded-qualifiers"
+#endif
 #define printf		lx_base_printf
 #define log		lx_base_log
 #define explicit_bzero	lx_base_explicit_bzero
@@ -178,6 +188,7 @@ struct dmi_system_id {
 static pthread_mutex_t os_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t os_woken = PTHREAD_COND_INITIALIZER;	/* (one for every address: a sleeper looks again anyway) */
 static bool verbose;
+static uint64_t radio_base = 0x80000000ull;
 
 void *lx_os_alloc(unsigned long size) { return calloc(1, size); }
 void lx_os_free(void *memory, unsigned long size __attribute__((unused))) { free(memory); }
@@ -189,7 +200,7 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 
 	if (memory != NULL) {
 		memset(memory, 0, size);
-		*address = 0x80000000ull;
+		*address = radio_base;
 	}
 	return memory;
 }
@@ -431,10 +442,175 @@ sizes_past_the_largest(void)
 	linuxkpi_kfree_skb(skb);
 }
 
+#ifdef CONFIG_ATH10K_SNOC
+static void
+packet_aperture(void)
+{
+	radio_base = (1ull << 35) - POOL_SIZE + 4096;
+	CHECK(lx_pool_init() == EIO && !pool.memory && !pool.free_count, "pool crosses SNOC mask");
+	radio_base = 0x80000000ull;
+	CHECK(lx_pool_init() == EIO && pool.retained_memory && !pool.memory, "no retry after bad allocation");
+}
+
+static void
+packet_sync(void)
+{
+	struct device radio = {0}, other = {0};
+	dma_addr_t ring;
+	radio_base = (1ull << 35) - POOL_SIZE;
+	CHECK(!lx_pool_init(), "last legal page");
+	CHECK(linux_dma_alloc_coherent(&radio, 128, &ring, 0) != NULL, "ring");
+	CHECK(lkpi_dma_map_phys(&radio, ring, 64, DMA_TO_DEVICE, 0) == DMA_MAPPING_ERROR, "no streaming aliases");
+	struct sk_buff *skb = linuxkpi_dev_alloc_skb(512, 0);
+	CHECK(skb != NULL, "allocate");
+	dma_addr_t addr = pmap_kextract((uintptr_t)skb->data);
+	const struct {
+		enum dma_data_direction dir;
+		bus_dmasync_op_t cpu, device;
+	} cases[] = {
+		{DMA_TO_DEVICE, BUS_DMASYNC_POSTWRITE, BUS_DMASYNC_PREREAD},
+		{DMA_FROM_DEVICE, BUS_DMASYNC_POSTREAD, BUS_DMASYNC_PREWRITE},
+		{DMA_BIDIRECTIONAL, BUS_DMASYNC_POSTREAD, BUS_DMASYNC_PREWRITE},
+	};
+	for (unsigned i = 0; i < nitems(cases); i++) {
+		CHECK(lkpi_dma_map_phys(&radio, addr, 256, cases[i].dir, 0) == addr, "map");
+		linuxkpi_dma_sync(&radio, addr, 256, cases[i].cpu);
+		if (cases[i].dir == DMA_BIDIRECTIONAL)
+			linuxkpi_dma_sync(&radio, addr, 256, BUS_DMASYNC_PREREAD);
+		linuxkpi_dma_sync(&radio, addr + 255, 1, cases[i].device);
+		CHECK(!pool.quarantined && pool.free_count == POOL_SLOTS-1, "valid subrange keeps lease");
+		CHECK(!lx_packet_sync_valid(&other, addr, 1, cases[i].cpu), "foreign device");
+		CHECK(!lx_packet_sync_valid(&radio, addr - 1, 1, cases[i].cpu), "before mapped data");
+		CHECK(!lx_packet_sync_valid(&radio, addr + 1, SIZE_MAX, cases[i].cpu), "length overflow");
+		CHECK(!lx_packet_sync_valid(&radio, addr, 0, cases[i].cpu), "empty sync");
+		CHECK(!lx_packet_sync_valid(&radio, UINT64_MAX, 1, cases[i].cpu), "address overflow");
+		CHECK(!lx_packet_sync_valid(&radio, addr, 1, 0), "unknown operation");
+		lkpi_dma_unmap(&radio, addr, 256, cases[i].dir, 0);
+		CHECK(!lx_packet_sync_valid(&radio, addr, 1, cases[i].cpu), "expired lease");
+	}
+	CHECK(lkpi_dma_map_phys(&radio, addr, 256, DMA_FROM_DEVICE, 0) == addr, "RX");
+	linuxkpi_dma_sync(&radio, addr, 256, BUS_DMASYNC_POSTWRITE);
+	CHECK(lx_pool_init() == EBUSY && !linuxkpi_dev_alloc_skb(64, 0), "bad sync blocks new work");
+	linuxkpi_kfree_skb(skb);
+	CHECK(pool.free_count == POOL_SLOTS-1, "sync did not end lease");
+	lkpi_dma_unmap(&radio, addr, 256, DMA_FROM_DEVICE, 0);
+	CHECK(pool.free_count == POOL_SLOTS && !lx_pool_finish_packets(), "exact completion still drains");
+}
+
+static void
+packet_dma(void)
+{
+	struct device radio = {0}, other = {0};
+	long before = allocations;
+	CHECK(lx_pool_init() == 0, "pool init");
+	struct sk_buff *a = linuxkpi_dev_alloc_skb(1200, GFP_KERNEL);
+	struct sk_buff *b = linuxkpi_dev_alloc_skb(2048, GFP_KERNEL);
+	CHECK(a && b && a->head != b->head, "distinct slots");
+	dma_addr_t rx = pmap_kextract((uintptr_t)a->data), tx = pmap_kextract((uintptr_t)b->data);
+	CHECK(lkpi_dma_map_phys(&radio, rx, 1201, DMA_FROM_DEVICE, 0) == DMA_MAPPING_ERROR, "over skb capacity");
+	CHECK(lkpi_dma_map_phys(&radio, rx, POOL_SLOT, DMA_FROM_DEVICE, 0) == DMA_MAPPING_ERROR, "cross slot");
+	CHECK(lkpi_dma_map_phys(&radio, tx + POOL_SLOT, 16, DMA_TO_DEVICE, 0) == DMA_MAPPING_ERROR, "unowned slot");
+	CHECK(lkpi_dma_map_phys(&radio, pool.address, 16, DMA_TO_DEVICE, 0) == DMA_MAPPING_ERROR, "unallocated ring");
+	CHECK(lkpi_dma_map_phys(&radio, tx, 32, DMA_NONE, 0) == DMA_MAPPING_ERROR, "direction");
+	CHECK(lkpi_dma_map_phys(NULL, tx, 32, DMA_TO_DEVICE, 0) == DMA_MAPPING_ERROR, "missing device");
+	CHECK(lkpi_dma_map_phys(&radio, rx, 1200, DMA_FROM_DEVICE, 4) == rx, "CE rx map");
+	CHECK(lkpi_dma_map_phys(&radio, tx, 32, DMA_TO_DEVICE, 0) == tx, "HTT tx map");
+	CHECK(lkpi_dma_map_phys(&radio, rx+1, 64, DMA_FROM_DEVICE, 4) == DMA_MAPPING_ERROR, "double lease");
+	linuxkpi_kfree_skb(a);
+	lkpi_dma_unmap(&other, rx, 1200, DMA_FROM_DEVICE, 4);
+	lkpi_dma_unmap(&radio, rx, 1200, DMA_TO_DEVICE, 4);
+	lkpi_dma_unmap(&radio, rx, 1200, DMA_FROM_DEVICE, 0);
+	lkpi_dma_unmap(&radio, rx, 1199, DMA_FROM_DEVICE, 4);
+	lkpi_dma_unmap(&radio, rx+1, 1200, DMA_FROM_DEVICE, 4);
+	CHECK(pool.free_count == POOL_SLOTS-2 && allocations == before+2, "early free and wrong unmaps retain both");
+	lkpi_dma_unmap(&radio, tx, 32, DMA_TO_DEVICE, 0);
+	CHECK(pool.free_count == POOL_SLOTS-2, "still owned by CPU");
+	uint8_t *head = b->head;
+	b->head = pool.memory;
+	linuxkpi_kfree_skb(b);
+	b->head = head+1;
+	linuxkpi_kfree_skb(b);
+	b->head = head;
+	CHECK(pool.free_count == POOL_SLOTS-2, "bad head refused");
+	linuxkpi_kfree_skb(b);
+	struct sk_buff *c = linuxkpi_dev_alloc_skb(32, GFP_KERNEL);
+	CHECK(c && c->head == head, "only completed packet reused");
+	lkpi_dma_unmap(&radio, rx, 1200, DMA_FROM_DEVICE, 4);
+	lkpi_dma_unmap(&radio, rx, 1200, DMA_FROM_DEVICE, 4);
+	CHECK(pool.free_count == POOL_SLOTS-1 && allocations == before+1, "exactly one deferred release");
+	CHECK(lkpi_dma_map_phys(&radio, rx, 32, DMA_FROM_DEVICE, 4) == DMA_MAPPING_ERROR, "released slot denied");
+	linuxkpi_kfree_skb(c);
+	CHECK(pool.free_count == POOL_SLOTS && allocations == before, "all packets returned");
+	CHECK(lx_pool_finish_packets() && !lx_pool_init(), "clean shutdown permits reuse");
+}
+
+static void
+packet_discard(void)
+{
+	struct device radio = {0};
+	struct idr pending = {0};
+	long before = allocations;
+	CHECK(!lx_pool_dma_available() && !lx_pool_init() && lx_pool_dma_available(), "first probe");
+	struct sk_buff *rx = linuxkpi_dev_alloc_skb(1500, 0), *tx = linuxkpi_dev_alloc_skb(350, 0);
+	CHECK(rx && tx, "CE RX and HTT data");
+	dma_addr_t a = pmap_kextract((uintptr_t)rx->data), b = pmap_kextract((uintptr_t)tx->data);
+	CHECK(lkpi_dma_map_phys(&radio, a, 1500, DMA_FROM_DEVICE, 0) == a, "posted RX");
+	CHECK(lkpi_dma_map_phys(&radio, b, 350, DMA_TO_DEVICE, 0) == b, "pending TX");
+	idr_init(&pending);
+	int id = idr_alloc(&pending, tx, 0, 16, 0);
+	CHECK(id >= 0 && idr_find(&pending, id) == tx, "HTT owns data after CE completion");
+	lx_pool_retire_dma();
+	CHECK(!lx_pool_dma_available() && !linuxkpi_dev_alloc_skb(64, 0), "no refill during cleanup");
+	lkpi_dma_unmap(&radio, a, 1500, DMA_FROM_DEVICE, 0);
+	linuxkpi_kfree_skb(rx);
+	CHECK(idr_remove(&pending, id) == tx && !idr_find(&pending, id), "discard exactly once");
+	lkpi_dma_unmap(&radio, b, 350, DMA_TO_DEVICE, 0);
+	linuxkpi_kfree_skb(tx);
+	idr_destroy(&pending);
+	CHECK(pool.free_count == POOL_SLOTS && allocations == before, "descriptors drained");
+	CHECK(!lx_pool_finish_packets() && lx_pool_init() == EBUSY && !linuxkpi_dev_alloc_skb(64, 0),
+	    "software discard does not permit reuse");
+}
+
+static void
+packet_stop(void)
+{
+	struct device dev = {0};
+	dma_addr_t ring = 0;
+	long before = allocations;
+	CHECK(!lx_pool_init(), "init");
+	CHECK(linux_dma_alloc_coherent(&dev, 128, &ring, GFP_KERNEL) && ring, "permanent ring");
+	struct sk_buff *a = linuxkpi_dev_alloc_skb(2048, GFP_KERNEL);
+	struct sk_buff *b = linuxkpi_dev_alloc_skb(512, GFP_KERNEL);
+	CHECK(a && b, "CE buffers allocated");
+	dma_addr_t rx = pmap_kextract((uintptr_t)a->data), tx = pmap_kextract((uintptr_t)b->data);
+	CHECK(lkpi_dma_map_phys(&dev, rx, 2048, DMA_FROM_DEVICE, 0) == rx, "posted CE buffer");
+	linuxkpi_kfree_skb(a);
+	CHECK(!lx_pool_finish_packets() && lx_pool_init() == EBUSY, "live DMA blocks reuse at stop");
+	CHECK(!linux_dma_alloc_coherent(&dev, 128, &ring, GFP_KERNEL) && pool.rings_used == 128, "no new ring");
+	CHECK(!linuxkpi_dev_alloc_skb(100, GFP_KERNEL) && allocations == before+2, "no new packet");
+	CHECK(lkpi_dma_map_phys(&dev, tx, 512, DMA_TO_DEVICE, 0) == DMA_MAPPING_ERROR, "no new TX lease");
+	CHECK(lkpi_dma_map_phys(&dev, ring, 128, DMA_TO_DEVICE, 0) == DMA_MAPPING_ERROR, "no new ring mapping");
+	lkpi_dma_unmap(&dev, rx, 2047, DMA_FROM_DEVICE, 0);
+	CHECK(pool.free_count == POOL_SLOTS-2, "inexact unmap keeps both pinned");
+	lkpi_dma_unmap(&dev, rx, 2048, DMA_FROM_DEVICE, 0);
+	linuxkpi_kfree_skb(b);
+	CHECK(pool.free_count == POOL_SLOTS && allocations == before, "completion and CPU free drain");
+	CHECK(!lx_pool_finish_packets() && lx_pool_init() == EBUSY && pool.address == ring, "no implicit reopen");
+}
+#endif
+
 static const struct {
 	const char *name;
 	void (*run)(void);
 } scenarios[] = {
+#ifdef CONFIG_ATH10K_SNOC
+	{ "packet_aperture", packet_aperture },
+	{ "packet_sync", packet_sync },
+	{ "packet_dma", packet_dma },
+	{ "packet_discard", packet_discard },
+	{ "packet_stop", packet_stop },
+#endif
 	{ "delayed_pending_on_queue", delayed_pending_on_queue },
 	{ "delayed_pending_waiting", delayed_pending_waiting },
 	{ "kfree_null", kfree_null },

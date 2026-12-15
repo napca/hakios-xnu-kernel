@@ -175,10 +175,10 @@ F:	drivers/iokit/BoardGPU.cpp
 F:	drivers/iokit/MiniIOSurface.cpp
 F:	drivers/iokit/MiniIOSurface.h
 F:	drivers/iokit/MiniIOMobileFramebuffer.cpp
-F:	components/metal/
+F:	graphics/arcturus/
 T:	workbench/adreno_driver_test.c
 T:	workbench/board_test.c
-T:	components/metal/plugin/Makefile (make -C components/metal/plugin test)
+T:	graphics/arcturus/Makefile (make -C graphics/arcturus test)
 D:	Documentation/metal-glass.md
 D:	Documentation/metal-plugin.md
 K:	gpu-a660; gpu=, metal=
@@ -446,6 +446,8 @@ F:	drivers/board/fts.c
 F:	drivers/board/fts_protocol.h
 F:	drivers/board/ft5x06.c
 F:	drivers/board/ft5x06_report.h
+F:	drivers/board/novatek_ts.c
+F:	drivers/board/novatek_report.h
 F:	drivers/board/synaptics_report.h
 T:	workbench/touch_goodix_wiring_test.c
 T:	workbench/touch_goodix_poll_test.c
@@ -455,8 +457,9 @@ T:	workbench/touch_fts_read_test.c
 T:	workbench/touch_fts_reports_test.c
 T:	workbench/touch_fts_thread_test.c
 T:	workbench/touch_ft5x06_test.c
+T:	workbench/touch_novatek_test.c
 T:	workbench/synaptics_report_test.c
-K:	touch-goodix, touch-ft3658u, touch-ft5x06; touchscreen=
+K:	touch-goodix, touch-ft3658u, touch-ft5x06, touch-novatek; touchscreen=
 
 WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c

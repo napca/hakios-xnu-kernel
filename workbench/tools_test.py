@@ -303,7 +303,8 @@ class Repository(unittest.TestCase):
             count = len(re.findall(r'->write_blocks\(', path.read_text()))
             if count:
                 places[path.relative_to(ROOT / 'arch/arm64/boot').as_posix()] = count
-        self.assertEqual(places, {'src/logstore.c': 1, 'src/dsu_write.c': 1, 'src/ufs_service.c': 1})
+        self.assertEqual(places, {'src/logstore.c': 1, 'src/dsu_write.c': 1, 'src/ufs_service.c': 1,
+                                  'src/oops_final.c': 3})
         section = (ROOT / 'arch/arm64/boot/README.md').read_text().split('## What it writes to the phone\'s storage')[1]
         for place in places:
             self.assertIn(f'`{place}`', section, f'arch/arm64/boot/README.md does not say that {place} writes to the storage')
@@ -360,7 +361,7 @@ class Repository(unittest.TestCase):
         # the kernel reads (Documentation/boot-args.md) or Darwin's side of ours does (its sources say "NAME=")
         defconfig = tool('defconfig')
         documented = set(re.findall(r'(?m)^\| `([^`]+)` \|', (ROOT / 'Documentation/boot-args.md').read_text()))
-        darwin_side = '\n'.join(p.read_text(errors='replace') for d in ('components', 'userland/userland/src', 'darwin')
+        darwin_side = '\n'.join(p.read_text(errors='replace') for d in ('components', 'graphics/arcturus', 'userland/userland/src', 'darwin')
                                 for p in (ROOT / d).rglob('*') if p.suffix in ('.c', '.m', '.h') and p.is_file())
         configs = sorted((ROOT / 'arch/arm64/configs').glob('*_defconfig'))
         self.assertGreater(len(configs), 3)

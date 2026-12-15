@@ -851,9 +851,9 @@ iounmap(void *address)
  * Memory the radio itself reads and writes: its rings, and the buffers it fills. The radio
  * reaches memory through the SoC's SMMU, which lets it see what it has been shown and nothing
  * else; so all such memory comes out of one piece, taken once, which the kernel's side shows
- * the radio and says the radio's address of (lx_os_radio_memory()). That piece is not behind
- * the processor's cache: there is nothing to do between our writing and the radio's reading,
- * or the other way round. The first part of it is handed out for good, a stretch at a time
+ * the radio and says the radio's address of (lx_os_radio_memory()). The CPU accesses an
+ * uncached alias. Sharing it still requires ordering at DMA handoff. The first part of it
+ * is handed out for good, a stretch at a time
  * (rings); the rest is slots of one size, taken and given back (buffers).
  */
 #define POOL_SIZE	(44u << 20)
@@ -861,27 +861,102 @@ iounmap(void *address)
 #define POOL_SLOT	4096u
 #define POOL_SLOTS	((POOL_SIZE - POOL_RINGS) / POOL_SLOT)
 
+#ifdef CONFIG_ATH10K_SNOC
+/* snoc.c sets DMA_BIT_MASK(35) in probe, after lx_prepare has acquired the pool. */
+#define SNOC_DMA_LIMIT (1ull << 35)
+
+/* VM_WIMG_WCOMB requires ordering across the device's shareability domain.
+ * This orders accesses, it does not wait for a CE or invalidate an SMMU TLB. */
+static inline void
+lx_dma_barrier(void)
+{
+#ifdef __aarch64__
+	__asm__ volatile("dmb osh" ::: "memory");
+#else
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+/* CE and HTT stream one range per packet. The whole uncached arena stays
+ * mapped in the SMMU; this lease controls reuse *within* it, not teardown. */
+struct lx_packet_slot {
+	struct sk_buff *owner;
+	struct device *device;
+	unsigned long attributes;
+	uint16_t capacity, offset, length;
+	enum dma_data_direction direction;
+	bool pending_free;
+};
+#endif
+
 static struct {
 	uint8_t *memory;
 	unsigned long long address;		/* the radio's, of the first byte */
 	uint32_t rings_used;
 	uint32_t free_slots[POOL_SLOTS], free_count;
+#ifdef CONFIG_ATH10K_SNOC
+	struct lx_packet_slot packets[POOL_SLOTS]; /* protected by lx_os_lock */
+	bool quarantined;
+#endif
+	bool initializing;
+	int init_error;
+	/* A malformed allocator result may already be visible to a device. There
+	 * is no safe release contract yet: keep it pinned and refuse another pool. */
+	uint8_t *retained_memory;
+	unsigned long long retained_address;
 } pool;
 
 int
 lx_pool_init(void)
 {
+	unsigned long long address = 0;
+	uint8_t *memory;
+	int error;
+
+	lx_os_lock();
 	if (pool.memory != NULL) {
-		return (0);
+#ifdef CONFIG_ATH10K_SNOC
+		error = pool.quarantined ? EBUSY : 0;
+#else
+		error = 0;
+#endif
+		lx_os_unlock();
+		return (error);
 	}
-	pool.memory = lx_os_radio_memory(POOL_SIZE, &pool.address);
-	if (pool.memory == NULL) {
+	if (pool.init_error || pool.initializing) {
+		error = pool.init_error ? pool.init_error : EBUSY;
+		lx_os_unlock();
+		return (error);
+	}
+	pool.initializing = true;
+	lx_os_unlock();
+	/* Allocation may sleep or call back into this layer. Never publish the
+	 * pointer/free list until the entire pool is validated and initialized. */
+	memory = lx_os_radio_memory(POOL_SIZE, &address);
+	lx_os_lock();
+	pool.initializing = false;
+	if (memory == NULL) {
+		lx_os_unlock();
 		return (ENOMEM);
+	}
+	bool invalid = address == 0 || address > ~0ull - POOL_SIZE;
+#ifdef CONFIG_ATH10K_SNOC
+	invalid |= address > SNOC_DMA_LIMIT - POOL_SIZE || (address & (POOL_SLOT - 1)) != 0;
+#endif
+	if (invalid) {
+		pool.retained_memory = memory;
+		pool.retained_address = address;
+		pool.init_error = EIO;
+		lx_os_unlock();
+		return (EIO);
 	}
 	for (uint32_t i = 0; i < POOL_SLOTS; i++) {
 		pool.free_slots[i] = POOL_SLOTS - 1 - i;
 	}
 	pool.free_count = POOL_SLOTS;
+	pool.address = address;
+	pool.memory = memory;
+	lx_os_unlock();
 	printf("lx: %u MB for the radio to read and write; it knows them from %#llx on\n", POOL_SIZE >> 20, pool.address);
 	return (0);
 }
@@ -889,7 +964,11 @@ lx_pool_init(void)
 static bool
 in_pool(const void *memory, size_t size)
 {
-	return ((const uint8_t *)memory >= pool.memory && (const uint8_t *)memory + size <= pool.memory + POOL_SIZE);
+	/* Integer subtraction avoids undefined pointer arithmetic for unrelated or
+	 * wrapping caller ranges. An uninitialized pool admits no address. */
+	uintptr_t base = (uintptr_t)pool.memory, at = (uintptr_t)memory;
+	return (pool.memory != NULL && size != 0 && at >= base &&
+	    at - base < POOL_SIZE && size <= POOL_SIZE - (at - base));
 }
 
 void *
@@ -898,7 +977,7 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 	uint32_t at;
 
 	/* (a size that rounding up would carry past the largest there is, back to a few bytes: none, as Linux's) */
-	if (size > POOL_RINGS) {
+	if (size == 0 || size > POOL_RINGS || dma_handle == NULL) {
 		printf("lx: no room for %zu more bytes of rings\n", size);
 		return (NULL);
 	}
@@ -908,8 +987,15 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 	 * (as Linux gives it: a piece of a page or more starts on a page -- what the firmware is handed whole, the QMI target
 	 * memory's chunks, may need it -- and a smaller one on 64 bytes)
 	 */
-	at = size >= 4096 ? roundup2(pool.rings_used, 4096) : pool.rings_used;
-	if (pool.memory == NULL || at + size > POOL_RINGS) {
+	at = size >= 4096 && pool.rings_used <= POOL_RINGS ? roundup2(pool.rings_used, 4096) : pool.rings_used;
+#ifdef CONFIG_ATH10K_SNOC
+	if (pool.quarantined) {
+		lx_os_unlock();
+		return NULL;
+	}
+#endif
+	if (pool.memory == NULL || at > POOL_RINGS || size > POOL_RINGS - at ||
+	    pool.address > ~0ull - POOL_SIZE) {
 		lx_os_unlock();
 		printf("lx: no room for %zu more bytes of rings\n", size);
 		return (NULL);
@@ -951,28 +1037,159 @@ dma_free_noncoherent(struct device *dev, size_t size, void *memory, dma_addr_t h
 vm_paddr_t
 pmap_kextract(vm_offset_t va)
 {
-	return (in_pool((void *)va, 1) ? pool.address + ((uint8_t *)va - pool.memory) : 0);
+	return (pool.address <= ~0ull - POOL_SIZE && in_pool((void *)va, 1) ?
+	    pool.address + (va - (uintptr_t)pool.memory) : 0);
 }
+
+#ifdef CONFIG_ATH10K_SNOC
+/* SNOC disables NAPI before forcibly completing CE and HTT mappings. Even
+ * exact unmaps from that point can be software discards. Close admission
+ * under the same lock as map/allocation. This includes the initial firmware
+ * probe's stop. A subsequent WLAN OFF reply alone cannot reopen this pool. */
+void
+lx_pool_retire_dma(void)
+{
+	lx_os_lock();
+	pool.quarantined = true;
+	lx_os_unlock();
+}
+
+bool
+lx_pool_dma_available(void)
+{
+	lx_os_lock();
+	bool available = pool.memory != NULL && !pool.quarantined;
+	lx_os_unlock();
+	return available;
+}
+
+/* After removal, worker exit and IRQ detach, any remaining packet owner is
+ * unexpected. Pin the arena for this boot, even if a late completion arrives.
+ * Exact unmap/free remain legal. This is not an SMMU detach acknowledgement. */
+bool
+lx_pool_finish_packets(void)
+{
+	lx_os_lock();
+	if (pool.free_count != POOL_SLOTS) pool.quarantined = true;
+	bool clean = !pool.quarantined;
+	lx_os_unlock();
+	return clean;
+}
+
+/* Caller holds lx_os_lock. Return the descriptor allocation for disposal
+ * outside the lock. A slot is never pushed twice or while DMA is live. */
+static void *
+lx_packet_release(uint32_t index)
+{
+	struct lx_packet_slot *slot = &pool.packets[index];
+	if (!slot->owner || slot->length || pool.free_count >= POOL_SLOTS) return NULL;
+	void *raw = slot->owner->m;
+	*slot = (struct lx_packet_slot){0};
+	pool.free_slots[pool.free_count++] = index;
+	return raw;
+}
+#endif
 
 /* A buffer handed to the radio: it must be the pool's. */
 dma_addr_t
 lkpi_dma_map_phys(struct device *dev, vm_paddr_t address, size_t length, enum dma_data_direction direction, unsigned long attributes)
 {
-	if (address < pool.address || address + length > pool.address + POOL_SIZE) {
+	if (pool.memory == NULL || length == 0 || pool.address > ~0ull - POOL_SIZE ||
+	    address < pool.address || address - pool.address >= POOL_SIZE ||
+	    length > POOL_SIZE - (address - pool.address)) {
 		printf("lx: memory is given to the radio that it cannot reach (%zu bytes)\n", length);
 		return (DMA_MAPPING_ERROR);
 	}
+#ifdef CONFIG_ATH10K_SNOC
+	uint32_t at = address - pool.address;
+	bool ok = false;
+	/* Coherent rings already have device addresses. A streaming lease over
+	 * that region would also admit alignment holes and span allocations. */
+	if (at < POOL_RINGS || !dev ||
+	    (direction != DMA_TO_DEVICE && direction != DMA_FROM_DEVICE && direction != DMA_BIDIRECTIONAL)) {
+		return DMA_MAPPING_ERROR;
+	}
+	at -= POOL_RINGS;
+	lx_os_lock();
+	struct lx_packet_slot *slot = &pool.packets[at / POOL_SLOT];
+	uint32_t offset = at % POOL_SLOT;
+	if (!pool.quarantined && slot->owner && !slot->length && !slot->pending_free &&
+	    offset < slot->capacity && length <= slot->capacity - offset) {
+		slot->device = dev;
+		slot->attributes = attributes;
+		slot->direction = direction;
+		slot->offset = offset;
+		slot->length = length;
+		lx_dma_barrier();
+		ok = true;
+	}
+	lx_os_unlock();
+	if (!ok) return DMA_MAPPING_ERROR;
+#endif
 	return (address);
 }
 
 void
 lkpi_dma_unmap(struct device *dev, dma_addr_t address, size_t length, enum dma_data_direction direction, unsigned long attributes)
 {
+#ifdef CONFIG_ATH10K_SNOC
+	void *raw = NULL;
+	lx_os_lock();
+	if (pool.memory && address >= pool.address && address - pool.address >= POOL_RINGS &&
+	    address - pool.address < POOL_SIZE) {
+		uint32_t at = address - pool.address - POOL_RINGS;
+		struct lx_packet_slot *slot = &pool.packets[at / POOL_SLOT];
+		if (slot->owner && slot->length && slot->device == dev && slot->direction == direction &&
+		    slot->attributes == attributes && slot->offset == at % POOL_SLOT && slot->length == length) {
+			lx_dma_barrier();
+			slot->length = 0;
+			slot->device = NULL;
+			if (slot->pending_free) raw = lx_packet_release(at / POOL_SLOT);
+		}
+	}
+	lx_os_unlock();
+	if (raw) lkpi_kfree(raw);
+#endif
 }
+
+#ifdef CONFIG_ATH10K_SNOC
+/* FreeBSD 15.1 dma_sync_single_for_device emits PREREAD for TO_DEVICE
+ * and PREWRITE for FROM_DEVICE. Its bidirectional CPU sync emits both
+ * POSTREAD and PREREAD. Use a full barrier for each of these calls. */
+static bool
+lx_packet_sync_valid(struct device *dev, dma_addr_t address, size_t length, bus_dmasync_op_t op)
+{
+	if (!pool.memory || !dev || !length || address < pool.address ||
+	    address - pool.address < POOL_RINGS || address - pool.address >= POOL_SIZE) return false;
+	uint32_t at = address - pool.address - POOL_RINGS;
+	struct lx_packet_slot *slot = &pool.packets[at / POOL_SLOT];
+	uint32_t offset = at % POOL_SLOT;
+	if (!slot->owner || slot->device != dev || offset < slot->offset ||
+	    offset >= slot->offset + slot->length || length > slot->offset + slot->length - offset) return false;
+	switch (slot->direction) {
+	case DMA_TO_DEVICE:
+		return op == BUS_DMASYNC_PREREAD || op == BUS_DMASYNC_POSTWRITE;
+	case DMA_FROM_DEVICE:
+		return op == BUS_DMASYNC_PREWRITE || op == BUS_DMASYNC_POSTREAD;
+	case DMA_BIDIRECTIONAL:
+		return op == BUS_DMASYNC_PREWRITE || op == BUS_DMASYNC_POSTREAD || op == BUS_DMASYNC_PREREAD;
+	default:
+		return false;
+	}
+}
+#endif
 
 void
 linuxkpi_dma_sync(struct device *dev, dma_addr_t address, size_t length, bus_dmasync_op_t op)
 {
+#ifdef CONFIG_ATH10K_SNOC
+	/* The ABI is void. Preserve outstanding leases for exact unmap and
+	 * refuse new work after an invalid handoff. */
+	lx_os_lock();
+	if (!lx_packet_sync_valid(dev, address, length, op)) pool.quarantined = true;
+	lx_dma_barrier();
+	lx_os_unlock();
+#endif
 }
 
 /* ---- socket buffers --------------------------------------------------------------------------- */
@@ -995,15 +1212,27 @@ linuxkpi_dev_alloc_skb(size_t size, gfp_t gfp)
 		return (NULL);
 	}
 	lx_os_lock();
-	if (pool.free_count == 0) {
+	if (pool.free_count == 0
+#ifdef CONFIG_ATH10K_SNOC
+	    || pool.quarantined
+#endif
+	    ) {
 		lx_os_unlock();
 		lkpi_kfree(raw);
 		printf("lx: no buffer left\n");
 		return (NULL);
 	}
 	slot = pool.free_slots[--pool.free_count];
-	lx_os_unlock();
 	skb = (struct sk_buff *)roundup2((uintptr_t)raw, 64);
+#ifdef CONFIG_ATH10K_SNOC
+	if (slot >= POOL_SLOTS || pool.packets[slot].owner) {
+		lx_os_unlock();
+		lkpi_kfree(raw);
+		return NULL;
+	}
+	pool.packets[slot].owner = skb;
+	pool.packets[slot].capacity = size + NET_SKB_PAD;
+#endif
 	skb->m = raw;				/* (the field FreeBSD keeps for what is behind a buffer) */
 	skb->prev = skb->next = skb;
 	skb->shinfo = (struct skb_shared_info *)((uint8_t *)skb + roundup2(sizeof(struct sk_buff), 64));
@@ -1012,6 +1241,7 @@ linuxkpi_dev_alloc_skb(size_t size, gfp_t gfp)
 	skb_reset_tail_pointer(skb);
 	skb->end = skb->head + size + NET_SKB_PAD;
 	skb_reserve(skb, NET_SKB_PAD);
+	lx_os_unlock();
 	return (skb);
 }
 
@@ -1021,12 +1251,27 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 	if (skb == NULL) {
 		return;
 	}
+#ifdef CONFIG_ATH10K_SNOC
+	/* A malformed head must not free a descriptor still referenced by a slot. */
+	if (!in_pool(skb->head, 1) || skb->head < pool.memory + POOL_RINGS) return;
+	uint32_t at = skb->head - (pool.memory + POOL_RINGS);
+	struct lx_packet_slot *slot = &pool.packets[at / POOL_SLOT];
+	void *raw = NULL;
+	lx_os_lock();
+	if (at % POOL_SLOT == 0 && slot->owner == skb) {
+		slot->pending_free = true;
+		raw = lx_packet_release(at / POOL_SLOT);
+	}
+	lx_os_unlock();
+	if (raw) lkpi_kfree(raw);
+#else
 	if (in_pool(skb->head, 1) && skb->head >= pool.memory + POOL_RINGS) {
 		lx_os_lock();
 		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT);
 		lx_os_unlock();
 	}
 	lkpi_kfree(skb->m);
+#endif
 }
 
 /* ---- firmware files ---------------------------------------------------------------------------- */
@@ -1330,6 +1575,17 @@ lx_memory_say(void)
 {
 	lx_tell("lx: memory: %ld pieces of the kernel's out, %ld KB; of the radio's %u MB: %u KB of rings, %u of %u buffers out\n",
 	    allocations, allocated >> 10, POOL_SIZE >> 20, pool.rings_used >> 10, POOL_SLOTS - pool.free_count, POOL_SLOTS);
+}
+
+uint32_t
+lx_pool_free_slots(void)
+{
+	uint32_t count;
+
+	lx_os_lock();
+	count = pool.free_count;
+	lx_os_unlock();
+	return (count);
 }
 
 int

@@ -2,7 +2,7 @@
  * OpenDuet: a UEFI of OpenCore's own for Snapdragon phones, in place of a per-phone Mu-Silicium.
  *
  * A phone's ABL starts it as it starts Linux (`fastboot boot`), with the device tree it gives every Linux kernel: the
- * phone's memory and its reserved regions are in that tree, on every Snapdragon, so nothing here is per phone. What it
+ * phone's memory and its reserved regions are in that tree. Beryllium also checks resident claims before MMU-on. What it
  * does, in order:
  *
  *   1. reads the tree: the RAM, the reserved regions, the UART (QEMU), how PSCI is called;
@@ -434,6 +434,7 @@ struct range {
 #define MAX_RANGES      256     /* (a Snapdragon 8 Gen 2's tree has some 90 reserved regions) */
 static struct range ram[MAX_RANGES], reserved[MAX_RANGES];
 static unsigned ram_count, reserved_count;
+static int beryllium, incomplete_ranges;
 static int psci_hvc;
 static int hyp_watchdog;
 static uint64_t usb_dwc3[4];            /* the USB controllers (snps,dwc3) the tree has on: their registers */
@@ -442,6 +443,9 @@ static uint64_t ufs_hc;                 /* the UFS host controller (qcom,ufshc, 
 
 static void add_range(struct range *list, unsigned *count, uint64_t base, uint64_t size)
 {
+	if (size && (*count >= MAX_RANGES || size > UINT64_MAX - base || base + size > UINT64_MAX - (PAGE - 1))) {
+		incomplete_ranges = 1;
+	}
 	if (size == 0 || *count >= MAX_RANGES) {
 		return;
 	}
@@ -520,7 +524,11 @@ static void read_tree(const uint8_t *dtb)
 			if (depth < 0) {
 				continue;
 			}
-			if (bytes_same(prop, "#address-cells", 15)) {
+			if (depth == 0 && bytes_same(prop, "model", 6)) {
+				/* The stock P0/P1/P2/MP trees share generic SDM845 compatibles with other phones. */
+				static const char poco[] = "Xiaomi Technologies, Inc. Beryllium ";
+				beryllium = len > sizeof(poco) && !value[len - 1] && bytes_same(value, poco, sizeof(poco) - 1);
+			} else if (bytes_same(prop, "#address-cells", 15)) {
 				addr_cells[depth + 1] = be32(value);
 			} else if (bytes_same(prop, "#size-cells", 12)) {
 				size_cells[depth + 1] = be32(value);
@@ -531,6 +539,9 @@ static void read_tree(const uint8_t *dtb)
 				}
 				int is_memory = depth == 1 && starts(names[1], "memory");
 				int is_reserved = depth == 2 && starts(names[1], "reserved-memory");
+				if ((is_memory || is_reserved) && (!ac || ac > 2 || !sc || sc > 2 || len % step)) {
+					incomplete_ranges = 1;
+				}
 				for (uint32_t at = 0; step && at + step <= len; at += step) {
 					uint64_t base = cells(value + at, ac), size = cells(value + at + 4 * ac, sc);
 					if (is_memory) {
@@ -591,6 +602,8 @@ static void subtract(uint64_t base, uint64_t end)
 			usable[usable_count].base = end;
 			usable[usable_count++].end = u->end;
 			u->end = base;
+		} else {
+			incomplete_ranges = 1;
 		}
 	}
 }
@@ -803,15 +816,32 @@ static int map_take(uint64_t base, uint64_t pages, uint32_t type)
 }
 
 /* the free memory there is, as the map's conventional memory, and what is in use carved from it */
-static void map_build(const uint8_t *dtb, uint8_t *base, uint64_t image_bytes)
+static int resident_claim(uint64_t start, uint64_t size, uint32_t type)
 {
+	if (!size || size > UINT64_MAX - start || start + size > UINT64_MAX - (PAGE - 1)) {
+		return 0;
+	}
+	uint64_t at = start & ~(PAGE - 1);
+	return map_take(at, (start + size - at + PAGE - 1) / PAGE, type);
+}
+
+static int map_build(const uint8_t *dtb, uint8_t *base, uint64_t image_bytes)
+{
+	if (beryllium && (incomplete_ranges || usable_count > MAX_DESCRIPTORS - 4)) {
+		return 0;
+	}
 	for (unsigned i = 0; i < usable_count; i++) {
+		if (beryllium) {
+			if (usable[i].base >= usable[i].end) return 0;
+			for (unsigned j = 0; j < i; j++) {
+				if (usable[i].base < usable[j].end && usable[j].base < usable[i].end) return 0;
+			}
+		}
 		map_insert(usable[i].base, (usable[i].end - usable[i].base) / PAGE, EfiConventionalMemory);
 	}
-	uint64_t at = (uint64_t)(uintptr_t)base & ~(PAGE - 1);
-	map_take(at, ((uint64_t)(uintptr_t)base + image_bytes - at + PAGE - 1) / PAGE, EfiBootServicesCode);
-	at = (uint64_t)(uintptr_t)dtb & ~(PAGE - 1);
-	map_take(at, ((uint64_t)(uintptr_t)dtb + be32(dtb + 4) - at + PAGE - 1) / PAGE, EfiBootServicesData);
+	int code = resident_claim((uintptr_t)base, image_bytes, EfiBootServicesCode);
+	int tree = resident_claim((uintptr_t)dtb, be32(dtb + 4), EfiBootServicesData);
+	return code && tree;
 }
 
 /* --- the boot services ---------------------------------------------------------------------------------------- */
@@ -1702,12 +1732,18 @@ static int guid_is(const efi_guid *a, const efi_guid *b)
 
 static efi_status bs_locate_protocol(const efi_guid *guid, void *registration, void **iface)
 {
+	static const efi_guid usb_idle_guid = EFI_HAKIOS_USB_IDLE_GUID;
+	static const struct efi_hakios_usb_idle usb_idle = { 1, sizeof(usb_idle), 1 };
 	(void)registration;
 	if (iface == NULL) {
 		return EFI_INVALID_PARAMETER;
 	}
 	if (guid_is(guid, &gop_guid) && gop.mode != NULL) {
 		*iface = &gop;
+		return EFI_SUCCESS;
+	}
+	if (guid_is(guid, &usb_idle_guid)) {
+		*iface = (void *)&usb_idle;
 		return EFI_SUCCESS;
 	}
 	*iface = NULL;
@@ -2508,11 +2544,16 @@ void duet_main(const uint8_t *dtb, uint8_t *base)
 	}
 	say("RAM ranges", ram_count);
 	say("reserved regions", reserved_count);
+	if (beryllium && !map_build(dtb, base, image_bytes)) {
+		fail("incomplete RAM map or unclaimed resident image/FDT", image_bytes);
+	}
 	map_all();
 	stripe(1, 0x2060ff);
 	say("MMU on, page tables", tables_used);
 
-	map_build(dtb, base, image_bytes);
+	if (!beryllium) {
+		map_build(dtb, base, image_bytes);
+	}
 	if (payload) {
 		uint64_t to = c->payload_base, to_end = c->payload_base + c->payload_max;
 		uint64_t me = (uint64_t)(uintptr_t)base, me_end = me + image_bytes;

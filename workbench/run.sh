@@ -28,6 +28,9 @@ run() {
 	fi
 }
 
+run loader_oops_final "$HERE/loader_oops_final_test.c"
+run loader_oops_final_disabled -DTEST_DISABLED -Wno-unused-function "$HERE/loader_oops_final_test.c"
+
 echo "== the repository's own checks (tools/check-links.py, tools/components.py)"
 python3 "$HERE/tools_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/maintainers_test.py" 2>&1 | tail -3 || failed=1
@@ -36,7 +39,52 @@ python3 "$HERE/phone_day_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/phone_ready_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/release_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/kconfig_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/gpu_submission_guard_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/gpu_surface_fence_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/iosurface_values_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/fb_thumbnail_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/haptic_spmi_identify_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/haptic_spmi_runtime_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/pmi8998_fg_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/pmi8998_init_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/metal_build_config_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/metal_host_bitcode_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/metal_nir_modes_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/arcturus_integration_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/usb_rx_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/usb_packet_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/lx_irq_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/lx_irq_drain_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/lx_irq_worker_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/lx_register_map_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/usb_dma_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/usb_phy_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/usb_qusb2_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/usb_supplies_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_mpss_load_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_wsmmu_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_rmtfs_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_msa_owner_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_worker_drain_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_assign_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_wlfw_mailbox_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_mss_halt_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_mss_reclaim_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/mi8_ready_registration_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/lx_radio_memory_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/lx_dma_pool_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/lx_snoc_description_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/lx_snoc_stop_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/lx_snoc_service_test.py" 2>&1 | tail -3 || failed=1
+if [ -f "${XNUDEPS:-$HERE/../../xnu-12377-hakios-deps}/build/ath10k/gen/htt_tx.c" ]; then
+	python3 "$HERE/lx_snoc_import_test.py" 2>&1 | tail -3 || failed=1
+else
+	echo 'SNOC import test skipped (run kernel/lx/build-ath10k.sh to stage Linux and FreeBSD)'
+fi
+python3 "$HERE/adsp_loader_audit_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/imported_entry_gate_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/bench_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/launchservices_identity_test.py" 2>&1 | tail -3 || failed=1
 
 echo "== boards (arch/arm64/boot/dts/, tools/boards.py)"
 python3 "$HERE/boards_test.py" 2>&1 | tail -3 || failed=1
@@ -46,6 +94,7 @@ python3 "$HERE/device_test.py" 2>&1 | tail -3 || failed=1
 echo "== the boot image a phone is started with (arch/arm64/boot/mkboot.py)"
 python3 "$HERE/mkboot_test.py" 2>&1 | tail -3 || failed=1
 python3 "$HERE/image_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/identity_payload_test.py" 2>&1 | tail -3 || failed=1
 # The tables the code under test is built with: the repository's own boards and the tests' phones
 # (workbench/devices), which stand in for real ones -- device
 # packages are not part of this repository.
@@ -61,11 +110,13 @@ if command -v clang > /dev/null && command -v lld-link > /dev/null; then
 	echo "== loader (arch/arm64/boot/loader.c and its parts in arch/arm64/boot/src, with the generated platforms.h)"
 	# (in a directory of its own, with the identity that has nothing of Apple's: identity.h is made from an IPSW,
 	# and one made here must not decide whether this compiles)
-	mkdir -p "$WORK/loader"
-	cp -r "$HERE/../arch/arm64/boot/loader.c" "$HERE/../arch/arm64/boot/efi.h" "$HERE/../arch/arm64/boot/src" "$WORK/loader/"
-	cp "$WORK/identity/identity.h" "$WORK/loader/"
+	# Preserve the source layout for the USB ownership header shared with the kernel.
+	mkdir -p "$WORK/loader/arch/arm64/boot" "$WORK/loader/drivers/board"
+	cp -r "$HERE/../arch/arm64/boot/loader.c" "$HERE/../arch/arm64/boot/efi.h" "$HERE/../arch/arm64/boot/src" "$WORK/loader/arch/arm64/boot/"
+	cp "$HERE/../drivers/board/usb_owner.h" "$WORK/loader/drivers/board/"
+	cp "$WORK/identity/identity.h" "$WORK/loader/arch/arm64/boot/"
 	if clang --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-protector -fshort-wchar \
-		-mgeneral-regs-only -O1 -Wall -Wextra -Werror -Wno-unused-parameter -I"$BOARDS" -c "$WORK/loader/loader.c" -o "$WORK/loader.obj" &&
+		-mgeneral-regs-only -O1 -Wall -Wextra -Werror -Wno-unused-parameter -I"$BOARDS" -c "$WORK/loader/arch/arm64/boot/loader.c" -o "$WORK/loader.obj" &&
 	    lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /base:0xA1000000 /Brepro \
 		"/out:$WORK/loader.efi" "$WORK/loader.obj"; then
 		echo "loader.efi: $(stat -c %s "$WORK/loader.efi") bytes, ok"
@@ -95,6 +146,19 @@ python3 "$HERE/qemu_helpers_test.py" 2>&1 | tail -3 || failed=1
 
 echo "== boot-args reference (tools/bootargs.py)"
 python3 "$HERE/bootargs_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/job_cache_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/job_cache_mount_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/bt_job_policy_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/bt_retry_overlay_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/poco_performance_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/poco_flip_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/poco_rows_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/poco_peripherals_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/torch_probe_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/torch_probe_evidence_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/var_apfs_mount_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/var_persist_probe_test.py" 2>&1 | tail -3 || failed=1
+python3 "$HERE/loader_return_console_test.py" 2>&1 | tail -3 || failed=1
 
 echo "== porting_test (Documentation/porting.md on a made-up phone)"
 "$HERE/porting_test.sh" || failed=1
@@ -144,7 +208,7 @@ scenarios() {
 		timeout 120 $runner "$binary" "$scenario" || failed=1
 	done
 }
-for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test example_led_test; do
+for test in bt_uart_test bt_hci_test bt_qca_test bt_queue_test bt_host_test bt_wcn6750_test loader_test loader_window_test loader_download_test loader_dsu_test loader_log_partition_test loader_own_partition_test board_test drivers_list_test touch_goodix_wiring_test touch_fts_wiring_test touch_fts_read_test touch_goodix_poll_test touch_reports_test touch_fts_reports_test touch_fts_thread_test touch_ft5x06_test geni_se_test geni_i2c_test geni_uart_test geni_spi_test spmi_test cmd_db_test rpmh_test tlmm_test qcom_cc_test qcom_pll_test qcom_vreg_test qcom_icc_test i2c_gpio_test smem_test glink_queue_test qrtr_frame_test mdt_test ipc_test backlight_driver_test thermal_driver_test cpufreq_driver_test ddr_driver_test buttons_driver_test rtc_driver_test torch_driver_test battery_driver_test plug_watch_test haptic_driver_test imu_driver_test adreno_driver_test cell_driver_test mpss_driver_test nas_test loc_xtra_test speaker_driver_test scmi_perf_test audio_device_test station_test apple80211_test lx_test camera_wiring_test camera_driver_test sound_driver_test wifi_driver_test mic_driver_test adsp_driver_test sparse_driver_test ufs_driver_test ufs_whitelist_test ufs_native_read_test input_queue_test guard_test gic_v3_irq_test psci_smp_test a64emu_test user_exception_trace_test memory_floor_test sandbox_blastdoor_test drivers_kconfig_test orientation_test sensor_axes_test sensors_test lsm6dso_test bmi160_test touch_novatek_test ufs_discovery_test firmware_fat_test firmware_probe_test mi8_firmware_test example_led_test; do
 	source=$HERE/$test.c
 	[ -f "$source" ] || source=$EXAMPLES/$test.c
 	echo "== $test (host${SANITIZE[0]:+, sanitizers})"
@@ -199,6 +263,11 @@ done
 printf '%s\n' '#if defined(__has_include_next)' '#if __has_include_next(<linux/types.h>)' '#include_next <linux/types.h>' \
 	'#endif' '#endif' > "$LXKPI_STUBS/linux/types.h"
 echo "== lx_base_test (host${SANITIZE[0]:+, sanitizers})"
+if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -DCONFIG_ATH10K_SNOC -I"$LXKPI_STUBS" "$HERE/lx_base_test.c" -o "$WORK/lx_snoc_base_test"; then
+	scenarios "" "$WORK/lx_snoc_base_test"
+else
+	failed=1
+fi
 if "$CC" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread "${SANITIZE[@]}" -I"$LXKPI_STUBS" "$HERE/lx_base_test.c" -o "$WORK/lx_base_test"; then
 	scenarios "" "$WORK/lx_base_test"
 else
@@ -213,7 +282,7 @@ fi
 DARWIN_STUBS=$WORK/darwin-headers
 for header in CoreFoundation/CoreFoundation.h CoreFoundation/CFPlugInCOM.h CoreAudioTypes/CoreAudioTypes.h mach/mach_time.h \
 	sys/ioccom.h objc/message.h objc/runtime.h dispatch/dispatch.h sys/sysctl.h CoreMedia/CoreMedia.h CoreVideo/CoreVideo.h \
-	IOSurface/IOSurfaceRef.h; do
+	IOSurface/IOSurfaceRef.h IOKit/IOKitLib.h; do
 	mkdir -p "$DARWIN_STUBS/$(dirname "$header")"
 	: > "$DARWIN_STUBS/$header"
 done

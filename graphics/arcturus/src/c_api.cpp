@@ -168,6 +168,7 @@ struct arcturus_engine_cb {
     std::shared_ptr<Buffer> indirect;  // arcturus_engine_cb_set_indirect's, for the next draw alone
     std::vector<CommandBuffer::DrawTime> drawTimes;   // arcturus_engine_cb_draw_time's, read at its first call (I 0)
     uint64_t indirectOffset = 0;
+    bool dedupRegs = true; // diagnostic opt-out; still encode every draw and all of its state
     std::shared_ptr<Deferrer> deferrer;   // the queue's, when it records deferred
     // jobs posted for this buffer and not yet done; shared so a job counting itself done keeps the counter alive even
     // if the command buffer was freed inside that job (a completion handler releasing the last reference)
@@ -272,7 +273,7 @@ void arcturus_engine_draw_group_stats(uint64_t built[8], uint64_t words[8], uint
 
 // Tiles, GMEM offsets and the shader compiler are built for one chip (a6xx.hpp). A kernel that does not say (0) is taken at its
 // word that it is that one: only a chip it names as another is refused, so that the window server stays on OpenGL ES there.
-bool arcturus_engine_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::kChipId; }
+bool arcturus_engine_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::kChipId || chip == a6xx::kChipIdA630; }
 [[maybe_unused]] static bool chipKnown(uint32_t chip) { return arcturus_engine_chip_known(chip); }
 
 static arcturus_engine_device* deviceOn(std::unique_ptr<Transport> t) {
@@ -351,6 +352,7 @@ arcturus_engine_device* arcturus_engine_open(void) {
     }
     bootProgressFrom(d->gpu->transport());
     d->gpu->setPoolEnabled(true);
+    a6xx::gActiveChipId = d->gpu->chipId() != 0 ? d->gpu->chipId() : a6xx::kChipId;
     return d;
 #endif
 #endif
@@ -1093,6 +1095,11 @@ void arcturus_engine_cb_set_gmem(arcturus_engine_cb* cb, int on) {
     cb->cb->setGmem(on != 0);
 }
 
+void arcturus_engine_cb_set_dedup_regs(arcturus_engine_cb* cb, int on) {
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, on] { cb->dedupRegs = on != 0; });
+    cb->dedupRegs = on != 0;
+}
+
 void arcturus_engine_cb_set_gmem_off(arcturus_engine_cb* cb, unsigned bits) {
     if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, bits] { cb->cb->setGmemOff(bits); });
     cb->cb->setGmemOff(bits);
@@ -1812,7 +1819,9 @@ int drawCommon(arcturus_engine_cb* cb, arcturus_engine_program* p, const struct 
             d.visibilityReset = pass->visibility_reset != 0;
         }
     }
-    if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb)) {
+    render::Options options;
+    options.dedupRegs = cb->dedupRegs;
+    if (!cb->cb->draw(p->program->program, rp, d, vsb, fsb, options)) {
         failed(cb->cb->error().empty() ? cb->cb->lastSkipped() : cb->cb->error());
         return -1;
     }

@@ -110,7 +110,7 @@ port), stock firmware under QEMU.
 
 ## What it writes to the phone's storage
 
-On a phone as it comes: nothing. The loader has three places where it writes, and each exists only
+On a phone as it comes: nothing. The loader has four places where it writes, and each exists only
 if you made it:
 
 | Where | When | The code |
@@ -118,8 +118,13 @@ if you made it:
 | A partition named `logdump` | After a run, its log and the kernel's, so that a run that ends in a reset leaves something. A phone without such a partition keeps the log in RAM only. | `src/logstore.c` |
 | The Darwin system image stored as an Android DSU image (`system_gsi`) | Only on `fastboot oem dsu patch OFFSET` followed by a download: into the image's own extents, read back. | `src/dsu_write.c` |
 | The port's own partition `darwin` | Only for a kernel started with `ufs_write=1`, only past what the build wrote there, and only if the partition's GPT entry is in every field the one the board file's `storage { }` gives. A board without `storage { }` has no such partition. | `src/ufs_service.c`, `src/own_partition.c` |
+| Dedicated POCO F1 `oops`, bytes 6–8 MiB | Only a build with `HAKIOS_LOADER_OOPS_FINAL` and boot argument `loader_oops_final=1`. Exact disk/partition GUIDs, primary GPT CRCs, geometry, firmware controller ownership and idle doorbell are required. Writes only the final combined log after kernel return; invalidates the old header, flushes payload, publishes checksum/token header, flushes and reads back. Existing native slots in bytes 0–6 MiB are untouched. | `src/oops_final.c` |
 
-Nothing else calls the firmware's `write_blocks`, and `make check` fails if a fourth place appears
+On POCO F1, `logdump` is mounted Android `/metadata`: always build with
+`HAKIOS_LOADER_NO_RAW_LOG=1`, which disables that legacy target. The dedicated
+terminal writer does not enable or reuse it. Logs in RAM alone do not survive reset.
+
+Nothing else calls the firmware's `write_blocks`, and `make check` fails if another place appears
 without a row here. No partition table is touched, nothing is erased, and no tool in this repository
 flashes anything.
 

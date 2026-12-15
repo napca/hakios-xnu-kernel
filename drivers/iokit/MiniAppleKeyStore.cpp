@@ -16,22 +16,38 @@
  * Requests that would need real keys or bags otherwise (creating or loading bags, keys kept in the
  * key store) are refused, logged once.
  *
+ * Opt-in aks_keys=1 instead implements no-passcode bags and AES key wrap using
+ * MiniAKSBag.h (shared Fajita protocol). Only device-entitled clients manage
+ * bags; device/keychain-entitled clients wrap keys. Serialized bags contain the
+ * device key in plaintext: no SEP, no hardware binding, no passcode protection.
+ * aks_log=1 logs bounded selector metadata, never key material or passcodes.
+ *
  * The protocol was worked out from the user-space side of Darwin 16.5: selectors, and the
  * DER-encoded answers ("SET of SEQUENCE { UTF8String key, INTEGER value }").
  */
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/random.h>
+#include <pexpert/pexpert.h>
+#include <libkern/crypto/aes.h>
 
 #include "MiniDrivers.h"
+#include "MiniAKSBag.h"
 
 enum {
 	kAKSOpenCheck           = 0x00,
+	kAKSCreateBag           = 0x02,
+	kAKSSaveBag             = 0x03,
+	kAKSUnloadBag           = 0x04,
+	kAKSSetSystem           = 0x05,
+	kAKSLoadBag             = 0x06,
 	kAKSGetLockState        = 0x07,         /* in: handle; out: state flags */
 	kAKSLockDevice          = 0x08,
 	kAKSUnlockDevice        = 0x09,
@@ -68,6 +84,9 @@ enum {
 
 static uint64_t gAKSLogged[4];          /* selectors already reported */
 static bool     gAKSNotifyState;
+static uint32_t gAKSKeys, gAKSLog;
+static uint8_t  gAKSCalls[256];
+static IOLock * gAKSLock;
 
 /* Append SEQUENCE { UTF8String key, INTEGER value } for a value below 128; returns the new length. */
 static size_t
@@ -149,17 +168,40 @@ class AppleKeyStoreUserClient : public IOUserClient
 	OSDeclareDefaultStructors(AppleKeyStoreUserClient);
 
 	static IOReturn answer(IOExternalMethodArguments * args, const uint8_t * bytes, size_t length);
+	bool fDevice, fKeychainKeys;
 
 public:
+	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
 private:
 	IOReturn method(uint32_t selector, IOExternalMethodArguments * args);
+	IOReturn keysMethod(uint32_t selector, IOExternalMethodArguments * args);
 };
 
 OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient);
+
+static bool
+hasEntitlement(task_t task, const char *name)
+{
+	OSObject *value = IOUserClient::copyClientEntitlement(task, name);
+	bool held = value == kOSBooleanTrue;
+	OSSafeReleaseNULL(value);
+	return held;
+}
+
+bool
+AppleKeyStoreUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+{
+	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
+		return false;
+	}
+	fDevice = hasEntitlement(owningTask, "com.apple.keystore.device");
+	fKeychainKeys = hasEntitlement(owningTask, "com.apple.keystore.access-keychain-keys");
+	return true;
+}
 
 IOReturn
 AppleKeyStoreUserClient::clientClose(void)
@@ -207,9 +249,13 @@ AppleKeyStoreUserClient::answer(IOExternalMethodArguments * args, const uint8_t 
 		}
 		ret = out->prepare();
 		if (ret == kIOReturnSuccess) {
-			out->writeBytes(0, bytes, length);
+			if (out->writeBytes(0, bytes, length) != length) {
+				ret = kIOReturnUnderrun;
+			}
 			out->complete();
-			args->structureOutputDescriptorSize = (uint32_t) length;
+			if (ret == kIOReturnSuccess) {
+				args->structureOutputDescriptorSize = (uint32_t) length;
+			}
 		}
 		return ret;
 	}
@@ -234,7 +280,201 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	if (result == kIOReturnSuccess && args->asyncWakePort != MACH_PORT_NULL) {
 		releaseAsyncReference64(args->asyncReference);
 	}
+	if (gAKSLog == 1 && selector < 256) {
+		IOLockLock(gAKSLock);
+		bool say = gAKSCalls[selector] < 24;
+		if (say) {
+			gAKSCalls[selector]++;
+		}
+		IOLockUnlock(gAKSLock);
+		if (say) {
+			char name[32] = "?";
+			proc_selfname(name, sizeof(name));
+			printf("aks: %s[%d] selector=0x%x scalars=%u/%u structure=%u/%u result=0x%x\n",
+			    name, proc_selfpid(), selector, args->scalarInputCount, args->scalarOutputCount,
+			    args->structureInputSize, args->structureOutputSize, result);
+		}
+	}
 	return result;
+}
+
+/* Strict, opt-in software-keybag ABI; unhandled state selectors use method(). */
+IOReturn
+AppleKeyStoreUserClient::keysMethod(uint32_t selector, IOExternalMethodArguments *args)
+{
+	const uint64_t *in = args->scalarInput;
+	uint64_t *out = args->scalarOutput;
+	IOReturn ret = kIOReturnSuccess;
+	AKSBag *bag;
+	int handle;
+	if (selector >= kAKSCreateBag && selector <= kAKSLoadBag) {
+		if (!fDevice) {
+			return kIOReturnNotPrivileged;
+		}
+	} else if (selector == kAKSWrapKey || selector == kAKSUnwrapKey) {
+		if (!fDevice && !fKeychainKeys) {
+			return kIOReturnNotPrivileged;
+		}
+	}
+	switch (selector) {
+	case kAKSCreateBag:
+		if (args->scalarInputCount != 6 || args->scalarOutputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		/* Only a no-passcode system bag. Never claim support for other bag types. */
+		if (in[0] != 0 || in[1] != UINT64_MAX || in[2] != 0 || in[3] != 0 || in[4] != 0 || in[5] != 0) {
+			return kIOReturnUnsupported;
+		}
+		IOLockLock(gAKSLock);
+		handle = bagCreate(0);
+		IOLockUnlock(gAKSLock);
+		if (handle < 0) {
+			return kIOReturnNoResources;
+		}
+		out[0] = (uint64_t)handle;
+		args->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+	case kAKSSaveBag: {
+		AKSBagBlob blob = {};
+		if (args->scalarInputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gAKSLock);
+		bag = bagFor(in[0]);
+		if (bag != NULL) {
+			bagSave(bag, &blob);
+		}
+		IOLockUnlock(gAKSLock);
+		ret = bag != NULL ? answer(args, (const uint8_t *)&blob, sizeof(blob)) : kIOReturnNotFound;
+		memset_s(&blob, sizeof(blob), 0, sizeof(blob));
+		return ret;
+	}
+	case kAKSLoadBag: {
+		AKSBagBlob blob = {};
+		if (args->scalarOutputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		if (args->structureInputDescriptor != NULL) {
+			IOMemoryDescriptor *desc = args->structureInputDescriptor;
+			if (desc->getLength() != sizeof(blob)) {
+				return kIOReturnBadArgument;
+			}
+			ret = desc->prepare();
+			if (ret != kIOReturnSuccess) {
+				return ret;
+			}
+			bool whole = desc->readBytes(0, &blob, sizeof(blob)) == sizeof(blob);
+			desc->complete();
+			if (!whole) {
+				memset_s(&blob, sizeof(blob), 0, sizeof(blob));
+				return kIOReturnBadArgument;
+			}
+		} else if (args->structureInput != NULL && args->structureInputSize == sizeof(blob)) {
+			memcpy(&blob, args->structureInput, sizeof(blob));
+		} else {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gAKSLock);
+		handle = bagLoad(&blob, sizeof(blob));
+		IOLockUnlock(gAKSLock);
+		memset_s(&blob, sizeof(blob), 0, sizeof(blob));
+		if (handle < 0) {
+			return handle == -2 ? kIOReturnNoResources : kIOReturnBadArgument;
+		}
+		out[0] = (uint64_t)handle;
+		args->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+	}
+	case kAKSUnloadBag:
+		if (args->scalarInputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gAKSLock);
+		if (in[0] == 0 || bagFor(in[0]) == NULL) {
+			ret = kIOReturnNotFound;
+		} else if (in[0] == (uint64_t)gAKSSystem) {
+			ret = kIOReturnNotPermitted;
+		} else {
+			bagUnload((int)in[0]);
+		}
+		IOLockUnlock(gAKSLock);
+		return ret;
+	case kAKSSetSystem:
+		if (args->scalarInputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		if (args->scalarInputCount >= 4 && in[3] != 0) {
+			return kIOReturnUnsupported;
+		}
+		IOLockLock(gAKSLock);
+		ret = bagSetSystem(in[0]) ? kIOReturnSuccess : kIOReturnNotReady;
+		IOLockUnlock(gAKSLock);
+		return ret;
+	case kAKSGetSystem:
+		if (args->scalarOutputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gAKSLock);
+		handle = gAKSSystem;
+		IOLockUnlock(gAKSLock);
+		if (handle < 0) {
+			return kIOReturnNotFound;
+		}
+		out[0] = (uint64_t)handle;
+		args->scalarOutputCount = 1;
+		return kIOReturnSuccess;
+	case kAKSGetBagUUID: {
+		uint8_t uuid[16];
+		if (args->scalarInputCount < 1) {
+			return kIOReturnBadArgument;
+		}
+		IOLockLock(gAKSLock);
+		bag = bagFor(in[0]);
+		if (bag != NULL) {
+			memcpy(uuid, bag->uuid, sizeof(uuid));
+		}
+		IOLockUnlock(gAKSLock);
+		return bag != NULL ? answer(args, uuid, sizeof(uuid)) : kIOReturnNotFound;
+	}
+	case kAKSWrapKey:
+	case kAKSUnwrapKey: {
+		uint8_t bytes[72] = {};
+		size_t length = args->structureInputSize;
+		bool wrapping = selector == kAKSWrapKey;
+		if (args->scalarInputCount < 2 || args->structureInput == NULL || length % 8 != 0 ||
+		    (wrapping ? (length < 16 || length > 64) : (length < 24 || length > 72))) {
+			return kIOReturnBadArgument;
+		}
+		uint64_t keyClass = in[1] & 0xff;
+		if (keyClass < 1 || keyClass > AKS_CLASSES) {
+			return kIOReturnBadArgument;
+		}
+		if (keyClass == kAKSClassPasscodeOnly) {
+			return kIOReturnNotPermitted;
+		}
+		IOLockLock(gAKSLock);
+		bag = bagFor(in[0]);
+		if (bag == NULL) {
+			ret = kIOReturnNotReady;
+		} else if (wrapping) {
+			kwWrap(bag->classKey[keyClass - 1], (const uint8_t *)args->structureInput, length, bytes);
+		} else if (!kwUnwrap(bag->classKey[keyClass - 1], (const uint8_t *)args->structureInput, length, bytes)) {
+			ret = kIOReturnNotPermitted;
+		}
+		IOLockUnlock(gAKSLock);
+		if (ret == kIOReturnSuccess) {
+			if (wrapping && args->scalarOutputCount >= 1) {
+				out[0] = in[1];
+				args->scalarOutputCount = 1;
+			}
+			ret = answer(args, bytes, wrapping ? length + 8 : length - 8);
+		}
+		memset_s(bytes, sizeof(bytes), 0, sizeof(bytes));
+		return ret;
+	}
+	default:
+		return kIOReturnInvalid;
+	}
 }
 
 IOReturn
@@ -244,6 +484,12 @@ AppleKeyStoreUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 	uint8_t der[128];
 	uint64_t * out = args->scalarOutput;
 
+	if (gAKSKeys == 1) {
+		IOReturn ret = keysMethod(selector, args);
+		if (ret != kIOReturnInvalid) {
+			return ret;
+		}
+	}
 	switch (selector) {
 	case kAKSOpenCheck:
 	case kAKSLockDevice:
@@ -365,6 +611,26 @@ MiniAppleKeyStoreStart(void)
 	/* user space looks for it by class, and by the path IOService:/IOResources/AppleKeyStore */
 	IOService * resources = IOService::getResourceService();
 	AppleKeyStore * store = OSTypeAlloc(AppleKeyStore);
+	PE_parse_boot_argn("aks_keys", &gAKSKeys, sizeof(gAKSKeys));
+	PE_parse_boot_argn("aks_log", &gAKSLog, sizeof(gAKSLog));
+	gAKSLock = IOLockAlloc();
+	if (gAKSLock == NULL) {
+		OSSafeReleaseNULL(store);
+		printf("MiniAppleKeyStore: cannot allocate bag lock\n");
+		return;
+	}
+	if (gAKSKeys == 1) {
+		/* No AppleEffaceableStorage/SEP: keybagd must read the plain plist. */
+		IORegistryEntry *defaults = IORegistryEntry::fromPath("/defaults", gIODTPlane);
+		OSData *yes = OSData::withBytes("\1\0\0\0", 4);
+		if (defaults == NULL || yes == NULL || !defaults->setProperty("no-effaceable-storage", yes)) {
+			printf("MiniAppleKeyStore: cannot publish no-effaceable-storage\n");
+		} else {
+			printf("MiniAppleKeyStore: software no-passcode bags; no effaceable storage or SEP protection\n");
+		}
+		OSSafeReleaseNULL(yes);
+		OSSafeReleaseNULL(defaults);
+	}
 
 	if (resources == NULL || store == NULL || !store->init() || !store->attach(resources)) {
 		OSSafeReleaseNULL(store);

@@ -1,0 +1,12 @@
+/dts-v1/;
+/ {
+	name = "sm7325";
+	description = "Test SoC, PMIC arbiter";
+	spmi {
+		core = <0x0c440000>;
+		cnfg = <0x0c40a000>;
+		observer = <0x0e600000>;
+		channels = <0x0c600000>;
+		ee = <0>;
+	};
+};

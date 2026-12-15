@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import contextlib
+import copy
 import shutil
 import sys
 import tempfile
@@ -318,6 +319,305 @@ class Sandbox(unittest.TestCase):
         self.board('\t\tfloor-mhz = <1000 1100 1100>;\n', '')
 
 
+class ADSPTransports(Sandbox):
+    ipc = dict(aoss=0xc300000, apss=0x17990000, smem=0x86000000,
+               smem_size=0x200000, smem_lock=0x1f43000)
+
+    def package(self, ipc=None, policy='none'):
+        (self.dir / 'devices/phone/soc.dtsi').write_text(
+            SOC + '/ {\n' + boards.show_text({'ipc': self.ipc if ipc is None else ipc}) + '};\n')
+        (self.dir / 'devices/phone/board.dts').write_text(
+            BOARD + '/ {\n' + boards.show_text({'adsp': dict(firmware='fw', memory=0x8c500000,
+                memory_size=0x1e00000, proxy_power=policy)}) + '};\n')
+
+    def test_apcs_and_legacy_ipcc_tables(self):
+        self.package()
+        self.assertEqual(self.problems(), '')
+        text = boards.table_text(*boards.load())
+        self.assertIn('.ipcc = 0x00000000, .apss = 0x17990000', text)
+        self.assertIn('.no_proxy_votes = 1', text)
+        self.assertNotIn('HAKIOS_HAS_ADSP', text)
+        ipc = dict(self.ipc)
+        del ipc['apss']
+        ipc['ipcc'] = 0x408000
+        self.package(ipc, 'lcx-lmx')
+        self.assertEqual(self.problems(), '')
+        text = boards.table_text(*boards.load())
+        self.assertIn('.ipcc = 0x00408000, .apss = 0x00000000', text)
+        self.assertIn('.no_proxy_votes = 0', text)
+
+    def test_ambiguous_missing_and_invalid_transports(self):
+        for ipc in (dict(self.ipc, ipcc=0x408000), dict(self.ipc, apss=0),
+                    dict(self.ipc, apss=0x17990001), dict(self.ipc, smem_size=1),
+                    dict(self.ipc, apss=1 << 32), dict(self.ipc, aoss=0),
+                    dict(self.ipc, smem=0), dict(self.ipc, smem_lock=0)):
+            with self.subTest(ipc=ipc):
+                self.package(ipc)
+                self.assertTrue(self.problems())
+        self.package(policy='guess')
+        self.assertIn('proxy-power', self.problems())
+
+    def test_xo_is_explicit_and_sdm845_only(self):
+        self.package()
+        self.assertIn('.rpmh_xo = 0', boards.table_text(*boards.load()))
+        self.board('proxy-power = "none";', 'proxy-power = "none"; rpmh-xo;')
+        self.assertIn('rpmh-xo requires SDM845', self.problems())
+        self.soc('name = "sm0001";', 'name = "sdm845";')
+        self.board('soc = "sm0001";', 'soc = "sdm845";')
+        self.soc('name = "sdm845";', 'name = "sdm845";\n rpmh { rsc = <0x179e0000>; tcs-offset = <0xd00>; cmd-db = <0x85fe0000>; cmd-db-size = <0x2000>; };')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.rpmh_xo = 1', boards.table_text(*boards.load()))
+
+
+class SLIMbusDescriptors(Sandbox):
+    ipc = ADSPTransports.ipc
+
+    def slim_package(self):
+        ADSPTransports.package(self)
+        self.soc('name = "sm0001";', 'name = "sdm845";')
+        self.board('soc = "sm0001";', 'soc = "sdm845";')
+        path = self.dir / 'devices/phone/board.dts'
+        path.write_text(path.read_text() + '/ { slimbus { ngd = <0x171c0000>; bam = <0x17184000>; instance = <0>; }; };\n')
+
+    def test_slim_is_passive_and_exact(self):
+        self.slim_package()
+        self.assertEqual(self.problems(), '')
+        text = boards.table_text(*boards.load())
+        self.assertIn('.slimbus = { .ngd = 0x171c0000, .bam = 0x17184000, .instance = 0 }', text)
+        self.assertNotIn('HAKIOS_HAS_ADSP', text)
+        for before, after in [('0x171c0000', '0x171c0001'), ('0x17184000', '0'), ('instance = <0>', 'instance = <1>')]:
+            self.slim_package()
+            self.board(before, after)
+            self.assertIn('only SDM845 NGD 1', self.problems())
+        self.slim_package()
+        self.board('soc = "sdm845";', 'soc = "sm0001";')
+        self.assertIn('SLIMbus requires SDM845', self.problems())
+
+
+class PassivePeripherals(Sandbox):
+    """Validate descriptors and the existing radio-admission/audio-disabled policy."""
+
+    wire = dict(model='wcn3990', mmio_base=0x18800000, mmio_size=0x800000,
+                ce_intids=list(range(446, 458)), irq_trigger='level-high',
+                smmu_base=0x15000000, smmu_stream=[0x40, 1],
+                rf_clock='rfclka2', clock_name='cxo_ref_clk_pin')
+    radio = dict(supplies=['ldoa5', 'ldoa7', 'ldoa17', 'ldoa25', 'ldoa23'],
+                 supply_min_uv=[800000, 1800000, 1304000, 3300000, 3300000],
+                 supply_max_uv=[800000, 1800000, 1304000, 3312000, 3312000],
+                 calibration_variant='xiaomi_beryllium', host_cap_policy='skip')
+    memory = dict(wlan_msa=0x8e300000, wlan_msa_size=0x100000,
+                  rmtfs=0xf6301000, rmtfs_size=0x200000,
+                  adsp=0x8c500000, adsp_size=0x1e00000,
+                  mpss=0x8e400000, mpss_size=0x7800000,
+                  mba=0x96900000, mba_size=0x200000)
+
+    def package(self, wire=None, radio=None, memory=None):
+        soc = SOC + '/ {\n' + boards.show_text({'wifi_snoc': self.wire if wire is None else wire}) + '};\n'
+        data = dict(wifi_snoc=self.radio if radio is None else radio,
+                    remoteproc_memory=self.memory if memory is None else memory)
+        board = BOARD + '/ {\n' + boards.show_text(data) + '};\n'
+        (self.dir / 'devices/phone/soc.dtsi').write_text(soc)
+        (self.dir / 'devices/phone/board.dts').write_text(board)
+
+    def test_complete_and_absent_descriptors(self):
+        self.assertEqual(self.problems(), '')
+        self.assertNotIn('.wifi_snoc =', boards.table_text(*boards.load()))
+        self.package()
+        self.assertEqual(self.problems(), '')
+        table = boards.table_text(*boards.load())
+        self.assertIn('.present = 1, .model = HAKIOS_SNOC_WCN3990', table)
+        self.assertIn('.ce_intids = { ' + ', '.join(map(str, range(446, 458))) + ' },', table)
+        self.assertIn('.min_uv = 1304000, .max_uv = 1304000', table)  # never round to mV
+        self.assertIn('.host_cap_policy = HAKIOS_HOST_CAP_SKIP', table)
+        self.assertIn('.wlan_msa = { .base = 0x8e300000ULL, .size = 0x100000ULL }', table)
+        self.assertIn('.rmtfs = { .base = 0xf6301000ULL, .size = 0x200000ULL }', table)
+        self.assertIn('.features = HAKIOS_HAS_CPUFREQ_EPSS,', table)
+        self.assertNotIn('HAKIOS_HAS_WIFI', table)
+        self.assertNotIn('.wifi =', table)
+
+    def test_all_required_values_and_nested_scalar_rejection(self):
+        for section, values in (('wire', self.wire), ('radio', self.radio), ('memory', self.memory)):
+            for key in values:
+                for action in ('missing', 'nested'):
+                    with self.subTest(section=section, key=key, action=action):
+                        changed = copy.deepcopy(values)
+                        if action == 'missing':
+                            del changed[key]
+                        else:
+                            changed[key] = {'unexpected': 1}
+                        self.package(**{section: changed})
+                        said = self.problems()
+                        self.assertIn(key.replace('_', '-'), said)
+        # check_file is also a public checker for already-parsed data: no nested root bypass.
+        problems = boards.Problems()
+        boards.check_file(self.dir / 'soc.dtsi', dict(name={}, description='test'), boards.SOC_SCHEMA, problems)
+        self.assertIn('str expected', '\n'.join(problems))
+
+    def test_scalar_types_unknown_nodes_and_policy_are_strict(self):
+        cases = [('wire', 'mmio_base', 'address'), ('wire', 'ce_intids', [False] * 12),
+                 ('wire', 'smmu_stream', 'stream'), ('wire', 'model', 'wcn6750'),
+                 ('wire', 'irq_trigger', 'edge-rising'), ('wire', 'rf_clock', 'bad/name'),
+                 ('wire', 'clock_name', ''), ('radio', 'supplies', [1, 2, 3, 4, 5]),
+                 ('radio', 'supply_min_uv', '800000'), ('radio', 'calibration_variant', '../cal'),
+                 ('radio', 'host_cap_policy', 'guess'), ('memory', 'wlan_msa', -1),
+                 ('memory', 'rmtfs_size', 1 << 64)]
+        for section, key, value in cases:
+            with self.subTest(section=section, key=key, value=value):
+                values = copy.deepcopy(getattr(self, section))
+                values[key] = value
+                self.package(**{section: values})
+                self.assertTrue(self.problems())
+        for section in ('wire', 'radio', 'memory'):
+            values = copy.deepcopy(getattr(self, section))
+            values['unknown_node'] = {'enabled': True}
+            self.package(**{section: values})
+            self.assertIn('unknown', self.problems())
+
+    def test_mmio_and_all_remoteproc_ranges(self):
+        for key, value in (('mmio_base', 0), ('mmio_size', 0), ('mmio_base', 0x18800001),
+                           ('mmio_size', 1), ('mmio_base', 0xfffffffffffff000),
+                           ('smmu_base', 0xfffffffffffff000), ('smmu_base', 0x18801000)):
+            self.package(wire=dict(self.wire, **{key: value}))
+            self.assertIn('page ranges', self.problems())
+        for name in boards.RPROC_RANGES:
+            for key, value in ((name, 0), (name, 1), (name, 0xfffffffffffff000),
+                               (name + '_size', 0), (name + '_size', 1)):
+                with self.subTest(key=key, value=value):
+                    self.package(memory=dict(self.memory, **{key: value}))
+                    self.assertIn('page range', self.problems())
+            for base in (0x18800000, 0x15000000):
+                self.package(memory=dict(self.memory, **{name: base}))
+                self.assertIn('overlaps Wi-Fi MMIO/SMMU', self.problems())
+            for other in boards.RPROC_RANGES:
+                if other != name:
+                    self.package(memory=dict(self.memory, **{name: self.memory[other]}))
+                    self.assertIn('overlaps', self.problems())
+
+    def test_all_twelve_wired_irqs_and_sid_mask(self):
+        for i in range(12):
+            for value in (0, 31, 1020, self.wire['ce_intids'][(i + 1) % 12]):
+                irqs = self.wire['ce_intids'].copy()
+                irqs[i] = value
+                self.package(wire=dict(self.wire, ce_intids=irqs))
+                self.assertIn('all 12 distinct wired', self.problems())
+        for irqs in (list(range(11)), list(range(32, 45))):
+            self.package(wire=dict(self.wire, ce_intids=irqs))
+            self.assertIn('all 12 distinct wired', self.problems())
+        for stream in ([], [0x40], [0x40, 1, 0], [0, 1], [0x8000, 1], [0x40, 0x8000], [0x40, 0x40]):
+            self.package(wire=dict(self.wire, smmu_stream=stream))
+            self.assertIn('15-bit SID', self.problems())
+
+    def test_five_supplies_and_rf_clock_separation(self):
+        for i in range(5):
+            for value in ('', 'too_long_name', 'bad/name', 'rfclka2', self.radio['supplies'][(i + 1) % 5]):
+                names = self.radio['supplies'].copy()
+                names[i] = value
+                self.package(radio=dict(self.radio, supplies=names))
+                self.assertTrue(self.problems(), (i, value))
+            for key, value in (('supply_min_uv', 0), ('supply_min_uv', 5000001), ('supply_max_uv', 5000001)):
+                volts = self.radio[key].copy()
+                volts[i] = value
+                self.package(radio=dict(self.radio, **{key: volts}))
+                self.assertIn('five microvolt ranges', self.problems())
+        for key in ('supplies', 'supply_min_uv', 'supply_max_uv'):
+            self.package(radio=dict(self.radio, **{key: self.radio[key][:-1]}))
+            self.assertIn('five', self.problems())
+
+    def test_cross_section_requirements_and_backend_ambiguity(self):
+        self.package()
+        self.soc(boards.show_text({'wifi_snoc': self.wire}), '')
+        self.assertIn('needs wifi-snoc { } in soc.dtsi', self.problems())
+        self.package()
+        self.board(boards.show_text({'remoteproc_memory': self.memory}), '')
+        self.assertIn('needs remoteproc-memory { } placements', self.problems())
+        self.package()
+        self.board('features = "cpufreq-epss";', 'features = "cpufreq-epss", "wifi-wcn6750";')
+        self.assertIn('cannot also select', self.problems())
+        self.package()
+        self.board('backlight {', 'wifi { radio-model = <0>; };\n\tbacklight {')
+        self.assertIn('cannot also select', self.problems())
+
+    def test_generated_c_is_passive_and_matches_helpers(self):
+        if not shutil.which(os.environ.get('CC', 'cc')):
+            self.skipTest('no C compiler')
+        self.package()
+        table = self.dir / 'board_table.h'
+        table.write_text(boards.table_text(*boards.load()))
+        source = self.dir / 'generated.c'
+        source.write_text('''#include <assert.h>
+#include "board/peripheral.h"
+#include "board_table.h"
+int main(void) {
+    const struct hakios_board *b = &hakios_boards[0];
+    assert(hakios_wifi_snoc_described(b));
+    assert(hakios_wcn3990_startup_ready(b)); /* admission, not hardware readiness */
+    assert(!hakios_mi8_audio_startup_ready(b));
+    assert(b->features == HAKIOS_HAS_CPUFREQ_EPSS);
+    for (unsigned i = 0; i < 12; i++) assert(b->wifi_snoc.ce_intids[i] == 446 + i);
+    assert(b->wifi_snoc.supplies[2].min_uv == 1304000);
+    assert(hakios_wifi_snoc_mmio_contains(b, 0x7ffffc, 4));
+    assert(!hakios_wifi_snoc_mmio_contains(b, 0x7ffffc, 5));
+    return 0;
+}
+''')
+        binary = self.dir / 'generated'
+        subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror',
+                        '-I' + str(ROOT / 'drivers'), str(source), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
+
+
+class SpmiHaptics(Sandbox):
+    """Board calibration is optional for identity, complete and bounded for playback."""
+
+    motor = dict(peripheral=0x3c0, misc_peripheral=0x209, trim_register=0xf3,
+                 wave_period_us=4878, vmax_mv=2812,
+                 effect=[0x3e, 0x3e, 0xbe, 0xa0, 0, 0, 0, 0])
+
+    def package(self, motor, spmi=True):
+        soc = SOC + ('/ { spmi { core = <0xc440000>; channels = <0xc600000>; '
+                     'observer = <0xe600000>; cnfg = <0xc40a000>; ee = <0>; }; };\n' if spmi else '')
+        (self.dir / 'devices/phone/soc.dtsi').write_text(soc)
+        (self.dir / 'devices/phone/board.dts').write_text(
+            BOARD + '/ {\n' + boards.show_text({'haptic_spmi': motor}) + '};\n')
+
+    def test_identity_and_complete_playback_generate(self):
+        for motor in ({'peripheral': 0x3c0}, self.motor):
+            with self.subTest(motor=motor):
+                self.package(motor)
+                self.assertEqual(self.problems(), '')
+                table = boards.table_text(*boards.load())
+                self.assertIn('.haptic_spmi = { .peripheral = 0x3c0', table)
+                if 'effect' in motor:
+                    self.assertIn('.wave_period_us = 4878', table)
+                    self.assertIn('.misc_peripheral = 521', table)
+                    self.assertIn('.effect = { 62, 62, 190, 160, 0, 0, 0, 0 }', table)
+
+    def test_partial_playback_and_missing_arbiter_rejected(self):
+        for key in self.motor.keys() - {'peripheral'}:
+            motor = copy.deepcopy(self.motor)
+            del motor[key]
+            self.package(motor)
+            self.assertIn('buffer playback needs all', self.problems())
+        self.package({'peripheral': 0x3c0}, spmi=False)
+        self.assertIn('identification needs spmi { }', self.problems())
+
+    def test_invalid_calibration_samples_and_types_rejected(self):
+        for key, value in [('peripheral', 0), ('peripheral', 0x1000),
+                           ('misc_peripheral', 0), ('misc_peripheral', 0x1000),
+                           ('wave_period_us', 4), ('wave_period_us', 20476),
+                           ('vmax_mv', 115), ('vmax_mv', 2813),
+                           ('trim_register', -1), ('trim_register', 256),
+                           ('effect', [0] * 7), ('effect', [0] * 9),
+                           ('effect', [0x40] + [0] * 7), ('effect', [1] + [0] * 7),
+                           ('effect', [256] + [0] * 7), ('vmax_mv', True),
+                           ('wave_period_us', '4878'), ('effect', [False] * 8)]:
+            with self.subTest(key=key, value=value):
+                motor = copy.deepcopy(self.motor)
+                motor[key] = value
+                self.package(motor)
+                self.assertTrue(self.problems())
+
+
 class Check(Sandbox):
     def test_empty_thermal_needs_sensors_and_a_frequency_backend(self):
         self.scmi_thermal()
@@ -557,7 +857,7 @@ class Check(Sandbox):
                     self.assertIn(reason, self.problems())
         path.write_text(listed + '/ {\n\tadsp {\n\t\tfirmware = "fw-audio-phone";\n\t\tmemory = <0x86700000>;\n\t\tmemory-size = <0x3000000>;\n\t};\n};\n')
         self.assertIn('.adsp = { .firmware = "fw-audio-phone", .memory = 0x86700000, .memory_size = 0x03000000, '
-                      '.charge_counter_divisor = 1 },',
+                          '.charge_counter_divisor = 1, .no_proxy_votes = 0, .rpmh_xo = 0 },',
                       boards.table_text(*boards.load()))
 
     def test_a_gpu_is_described_in_full(self):
@@ -598,6 +898,15 @@ class Check(Sandbox):
         # described but not listed: the data may be there before the driver is turned on
         path.write_text(plain + GPU)
         self.assertEqual(self.problems(), '')
+
+    def test_native_pmi8998_battery_needs_spmi_and_a_separate_feature(self):
+        self.board('"cpufreq-epss"', '"cpufreq-epss", "battery-pmi8998"')
+        self.assertIn('spmi { } in soc.dtsi', self.problems())
+        self.soc('\tthermal {', '\tspmi {\n\t\tcore = <0xc440000>;\n\t\tcnfg = <0xc40a000>;\n'
+                              '\t\tobserver = <0xe600000>;\n\t};\n\tthermal {')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('HAKIOS_HAS_BATTERY_PMI8998', boards.table_text(*boards.load()))
+        self.assertNotIn('HAKIOS_HAS_BATTERY_UEFI', boards.table_text(*boards.load()))
 
     def test_status_says_what_can_be_turned_on_next(self):
         def status():
@@ -803,7 +1112,7 @@ class Generate(Sandbox):
                       '.unique = { 0xfd6854ad, 0x24aa, 0x4fc3, { 0x94, 0xfe, 0x29, 0x01, 0x16, 0x85, 0x8d, 0x68 } },', platforms)
         self.assertIn('.first_lba = 25374720ULL, .last_lba = 30617594ULL, .write_first = 2042368ULL }', platforms)
         # ... and the kernel has where it begins, how long it is and from where it may write: the same file
-        self.assertIn('.storage = { .first_lba = 25374720ULL, .blocks = 5242875ULL, .write_first = 2042368ULL },',
+        self.assertIn('.storage = { .ufs_hc = 0x0ULL, .first_lba = 25374720ULL, .blocks = 5242875ULL, .write_first = 2042368ULL },',
                       boards.table_text(socs, found))
         for right, wrong, said in (
                 ('type-guid = "7c3457ef-0000-11aa-aa11-00306543ecac";', 'type-guid = "7c3457ef000011aaaa1100306543ecac";',
@@ -1066,7 +1375,7 @@ class Generate(Sandbox):
     def test_the_table_carries_the_way_to_the_other_processors(self):
         self.soc('\tthermal {', '\tipc {\n\t\taoss = <0xc300000>;\n\t\tipcc = <0x408000>;\n\t\tsmem = <0x80900000>;\n\t\tsmem-size = <0x200000>;\n\t\tsmem-lock = <0x1f43000>;\n\t};\n\tthermal {')
         self.assertEqual(self.problems(), '')
-        self.assertIn('.ipc = { .aoss = 0x0c300000, .ipcc = 0x00408000, .smem = 0x80900000, .smem_size = 0x200000, '
+        self.assertIn('.ipc = { .aoss = 0x0c300000, .ipcc = 0x00408000, .apss = 0x00000000, .smem = 0x80900000, .smem_size = 0x200000, '
                       '.smem_lock = 0x01f43000 },', boards.table_text(*boards.load()))
         # all of it or none: a mailbox without the memory is no way to anybody
         self.soc('smem-lock = <0x1f43000>;\n', '')
@@ -1341,6 +1650,17 @@ class Generate(Sandbox):
             boards.new_board('phone5', 'sm0001', dts)
         self.assertIn('\ttorch {\n\t\tflash = <0x2ee>;\n\t\talarm = <0x20a>;\n\t};\n', (self.dir / 'devices/phone5/board.dts').read_text())
         self.assertEqual(self.problems(), '')
+
+    def test_pmi8998_flashlight_requires_wiring_and_excludes_other_layouts(self):
+        self.soc('\tthermal {', '\tspmi {\n\t\tcore = <0xc440000>;\n\t\tcnfg = <0xc40a000>;\n\t\tobserver = <0xe600000>;\n\t\tchannels = <0xc600000>;\n\t};\n\tthermal {')
+        self.board('"cpufreq-epss"', '"cpufreq-epss", "torch-pmi8998"')
+        self.assertIn('feature "torch-pmi8998" needs torch { } in the board file', self.problems())
+        path = self.dir / 'devices/phone/board.dts'
+        path.write_text(path.read_text() + '/ { torch { flash = <0x3d3>; alarm = <0x224>; }; };\n')
+        self.assertEqual(self.problems(), '')
+        self.assertIn('.torch = { .flash = 0x3d3, .temp_alarm = 0x224 },', boards.table_text(*boards.load()))
+        self.board('"torch-pmi8998"', '"torch-pmi8998", "torch-pm8350c"')
+        self.assertIn('describe different flash modules: list only one', self.problems())
 
     def test_the_touch_controllers_reset_and_interrupt_are_found_in_a_tree(self):
         # under its bus, as a whole tree has it: the bus's registers too
@@ -2363,7 +2683,7 @@ class Repository(unittest.TestCase):
                                       ['gen', '--out', str(out)],
                                       capture_output=True, text=True, env={**os.environ, **environment})
                 self.assertEqual(done.returncode, 0, done.stderr)
-                self.assertIn('phone-buses, phone-cmd, phone-i2c, phone-keys, phone-scmi, phone-video', done.stdout)
+                self.assertIn('phone-buses, phone-cmd, phone-flash, phone-i2c, phone-keys, phone-scmi, phone-video', done.stdout)
                 self.assertIn('.name = "phone-cmd"', (out / 'board_table.h').read_text())
         finally:
             shutil.rmtree(out)

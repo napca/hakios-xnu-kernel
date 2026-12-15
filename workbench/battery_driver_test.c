@@ -78,6 +78,11 @@ HakiosBatteryReport(const void *state, unsigned size)
 
 void hakios_tl(const char *format __unused, ...) {}
 
+/* The native PMI8998 fallback shares the buttons' bus lock in the kernel.
+ * These UEFI-cache scenarios must not enter that bus at all. */
+void hakios_spmi_lock(void) { abort(); }
+void hakios_spmi_unlock(void) { abort(); }
+
 /*
  * The driver's copy of the cache, which a test can have the loader write into while it is made: half of it
  * copied, then a whole update made (the sequence even before and after it), then the rest. What is copied
@@ -429,6 +434,39 @@ board_without_it(void)
 	usleep(150 * 1000);
 	CHECK(mapped == 0 && mapped_elsewhere == 0 && s("battery_soc") == -1, "a board that does not list the feature maps nothing");
 	CHECK(!logged("battery:"), "and says nothing: %s", log_text);
+}
+
+/* get() only matches the leaf name. Check the actual registered namespace
+ * and data pointers used by the two generations of SpringBoard clients. */
+static void
+springboard_battery(void)
+{
+	struct hakios_battery_state state = {
+		.size = sizeof(state), .percent_hundredths = 10000, .voltage_uv = 4332000, .current_ua = 1000,
+		.temperature_hundredths = 2485, .present = 1, .external = 1, .status = 4,
+	};
+#define CHECK_ALIAS(leaf) do { \
+	const struct sysctl_oid *legacy = &fake_oid__kern_redwood_##leaf; \
+	CHECK(legacy->arg1 == fake_oid__kern_hakios_##leaf.arg1 && legacy->kind == 2 && \
+	    (legacy->flags & CTLFLAG_RW) == CTLFLAG_RD, "read-only alias %s", legacy->name); \
+} while (0)
+	CHECK_ALIAS(battery_soc);
+	CHECK_ALIAS(battery_present);
+	CHECK_ALIAS(battery_charger_present);
+	CHECK_ALIAS(battery_charging);
+#undef CHECK_ALIAS
+	phone("beryllium");
+	hakios_battery_report(&state);
+	CHECK(s("battery_soc") == 100 && s("battery_present") && s("battery_charger_present") && !s("battery_charging"),
+	    "DFS full on external power");
+	state.percent_hundredths = 7100;
+	state.status = 1;
+	hakios_battery_report(&state);
+	CHECK(s("battery_soc") == 71 && s("battery_charging"), "taking charge");
+	state.status = 2;
+	state.external = 0;
+	hakios_battery_report(&state);
+	CHECK(!s("battery_charging") && !s("battery_charger_present"), "unplugged");
 }
 
 /* what the audio DSP's battery manager reports instead: kept for the sysctls, handed on to Darwin's power source */
@@ -1137,6 +1175,7 @@ main(int argc, char **argv)
 		{ "torn_update", torn_update }, { "updated_while_copied", updated_while_copied }, { "empty_and_full", empty_and_full }, { "impossible_values", impossible_values }, { "not_a_cache", not_a_cache }, { "shorter_cache", shorter_cache }, { "goes_bad_later", goes_bad_later },
 		{ "another_version", another_version }, { "no_address", no_address }, { "off_by_default", off_by_default },
 		{ "board_without_it", board_without_it }, { "from_the_dsp", from_the_dsp }, { "asked_for_none", asked_for_none },
+		{ "springboard_battery", springboard_battery },
 		{ "the_arithmetic", the_arithmetic }, { "a_stale_figure_is_not_shown", a_stale_figure_is_not_shown },
 		{ "on_a_port_that_gives_too_little", on_a_port_that_gives_too_little },
 		{ "shown_a_little_at_a_time", shown_a_little_at_a_time }, { "the_dsp_knows_better", the_dsp_knows_better }, { "at_the_edges", at_the_edges },

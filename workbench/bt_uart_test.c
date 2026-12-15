@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include "fakekernel.h"
 #include "board/board.h"
+#include "board/time.h"
 #include "spmi_model.h"
 #include "rsc_model.h"
 #include "tlmm_model.h"
@@ -25,6 +26,7 @@ static bool clocks_off_until_voted;
 static unsigned se_reads_off, m_cancels, m_aborts, tx_starts;
 static bool rcg_stuck, rx_error, coalesced, sw_low, not_an_event, darwins_turn;
 static bool shortest_version, short_complete, other_first, last_word_four;
+static unsigned malformed_rx_words, malformed_rx_reads;
 static vm_offset_t unmapped;    /* a block ml_io_map() gives nothing for */
 
 /*
@@ -58,6 +60,28 @@ firmware_files(void)
 static unsigned fw_now, segments_seen, answers_given;
 static int refuse_segment = -1;
 static bool firmware_done, reset_unanswered;
+static bool download_stale_complete, download_vendor_missing;
+static bool wcn_model;
+static unsigned cts_blocked, cts_polls;
+static bool poco_reopen, reopen_inactive, reopen_open, reopen_dma, rfr_held, fifo_ready;
+/* GPIO45..48 before mux selection, common to both successes and fastnc. */
+static const uint32_t inherited_se6[] = { 1, 1, 3, 1 };
+static const char *id_case;
+static bool id_cts_high, id_restore_failed;
+static unsigned id_masks;
+static bool dfs_stuck, div_stuck, selector_stuck;
+static unsigned preset_writes, rcg_writes;
+static unsigned uart_sampling; /* production state, defined by included driver below */
+static uint32_t uart_source;
+static bool rx_cancel_stuck, rx_abort_stuck;
+static unsigned rx_aborts;
+static unsigned pulse_count, h4_count;
+static uint64_t off_tx_us, on_tx_us, cleanup_tx_us;
+static int pulse_fail = -1;
+static bool reopen_stuck;
+static bool tx_cancel_stuck, tx_abort_stuck, tx_ack_busy;
+static bool require_tx_snapshot;
+static bool loopback_test, loopback_short;
 
 static uint8_t tx[1100], rx[2048];
 static unsigned tx_size, rx_size, rx_pos, fifo_words, done_after;
@@ -110,6 +134,81 @@ peer(void)
 	static const uint8_t version[] = { 4, 0xff, 14, 0, 2, 0x50, 0x77, 0, 0, 0x34, 0x12, 0x78, 0x56, 0x44, 0x33, 0x22, 0x11 };
 	static const uint8_t complete[] = { 4, 0x0e, 16, 1, 0, 0xfc, 0, 0x50, 0x77, 0, 0, 0x34, 0x12, 0x78, 0x56, 0x44, 0x33, 0x22, 0x11 };
 	bool loopback = (engine[0x22c / 4] & 1) != 0;
+	if (loopback_test && loopback) {
+		CHECK(rx_pos == rx_size && rx_cancels == 1 && read_starts == 2,
+		    "stale hardware/software RX cleared before fresh internal probe");
+		memcpy(rx, tx, tx_size);
+		rx_size = silent ? 0 : tx_size - loopback_short;
+		rx_pos = 0;
+		if (garbled) rx[0] ^= 1;
+		engine[0x610 / 4] = stuck_tx ? 0 : 1;
+		return;
+	}
+	if (id_case && pulse_count == 2 && tx_size != 1) {
+		if (!h4_count) {
+			/* Both POCO captures: 0xa, patch 1, ROM 0x201, SoC 0x40010214. */
+			static const uint8_t answer[] = { 4, 0xff, 14, 0, 2, 10, 0, 0, 0, 1, 0, 1, 2, 0x14, 2, 1, 0x40 };
+			CHECK(tx_size == sizeof(ver_cmd) && !memcmp(tx, ver_cmd, sizeof(ver_cmd)), "only GETVER before identification");
+			CHECK(fifo_ready && rx_pos == rx_size && engine[0x630 / 4] == 0x8000000 && !engine[0x2ac / 4],
+			    "boot bytes discarded and FIFO backpressure established before GETVER");
+			h4_count++;
+			/* CTS rises during TX. Without a mask there is no DONE or reply. */
+			id_cts_high = true;
+			if (!(engine[0x25c / 4] & 2) || !strcmp(id_case, "stuck")) {
+				engine[0x40 / 4] |= 1; /* active until cancelled */
+				return;
+			}
+			memcpy(rx, answer, sizeof(answer));
+			rx_size = sizeof(answer);
+			rx_pos = 0;
+			if (!fifo_ready || !strcmp(id_case, "silent")) rx_size = 0;
+			if (!strcmp(id_case, "wrong")) rx[13] ^= 1;
+			if (!strcmp(id_case, "short")) { rx_size = 5; rx[2] = 2; }
+			engine[0x610 / 4] = 1;
+			done_after = 1;
+			return;
+		}
+		CHECK(!engine[0x25c / 4] && engine[0x630 / 4] == 1u << 27 && !id_cts_high,
+		    "hardware CTS and FIFO backpressure for every firmware, reset and Darwin packet");
+	} else if (wcn_model) {
+		if (tx_size == 1) {
+			/* Timestamp the byte arriving at the peer, before signalling TX done. */
+			uint64_t at = now_us();
+			CHECK(tx[0] == (pulse_count == 1 ? 0xfc : 0xc0), "unexpected power pulse %u: %#x", pulse_count, tx[0]);
+			if (pulse_count == 0) {
+				off_tx_us = at;
+			} else if (pulse_count == 1) {
+				on_tx_us = at;
+				uint64_t gap = on_tx_us - off_tx_us;
+				CHECK(poco_reopen ? (gap >= 300000 && gap <= 330000) : gap < 50000,
+				    "%s off-to-on gap %llu us", b->name, (unsigned long long)gap);
+			} else {
+				cleanup_tx_us = at;
+			}
+			unsigned div = uart_source / ((tx[0] == 0xc0 ? 2400 : 115200) * uart_sampling);
+			CHECK(engine[0x25c / 4] == 2, "CTS ignored for power pulse");
+			CHECK(engine[0x2ac / 4] == ((1u << 31) | (1u << 1)), "host RFR not-ready during pulse");
+			CHECK(engine[0x48 / 4] == (div << 4 | 1) && engine[0x4c / 4] == engine[0x48 / 4], "pulse baud");
+			if (poco_reopen) {
+				CHECK(!(engine[0x40 / 4] & (1u << 12)), "POCO RX stopped during pulse %#x", tx[0]);
+			} else if (tx[0] == 0xfc) {
+				CHECK(engine[0x40 / 4] & (1u << 12), "RX runs before power-on releases RFR for boot");
+				CHECK(engine[0x630 / 4] & (1u << 7), "startup receiver advertises RFR_OPEN");
+			}
+			if (tx[0] == 0xfc) {
+				/* Even residual FIFO data on a stopped port must be drained before H4. */
+				rx[0] = 0; rx[1] = 0xfd; rx_size = 2; rx_pos = 0;
+				if (reopen_stuck) rx_cancel_stuck = rx_abort_stuck = true;
+			}
+			engine[0x610 / 4] = (int)pulse_count++ == pulse_fail ? 0 : 1;
+		} else {
+			CHECK(tx_size >= 4 && tx[0] == 1, "H4 only after NVM disables IBS");
+			CHECK(rx_pos == rx_size, "boot bytes discarded before H4 handoff");
+			h4_count++;
+			engine[0x610 / 4] = stuck_tx ? 0 : 1;
+		}
+		return;
+	}
 	if (tx_size >= 6 && tx[0] == 1 && tx[1] == 0x00 && tx[2] == 0xfc && tx[4] == 0x1e) {
 		/* a segment of the firmware: kept as the file it is part of, answered when the file's mode or its end says */
 		unsigned length = tx[5];
@@ -124,16 +223,23 @@ peer(void)
 			last = fw[fw_now].got >= fw[fw_now].size;
 			rx_size = 0;
 			if ((int)segments_seen == refuse_segment) {
-				static const uint8_t no[] = { 4, 0xff, 3, 0x00, 0x1e, 0x05 };
+				static const uint8_t no[] = { 4, 0xff, 3, 0x00, 0x04, 0x05 };
 
 				memcpy(rx, no, sizeof(no));
 				rx_size = sizeof(no);
 			} else if (last || fw[fw_now].mode == 0 || fw[fw_now].mode == 2) {
-				static const uint8_t yes[] = { 4, 0xff, 3, 0x00, 0x1e, 0x00 };
+				static const uint8_t yes[] = { 4, 0xff, 3, 0x00, 0x04, 0x00 };
 
 				memcpy(rx, yes, sizeof(yes));
 				rx_size = sizeof(yes);
 				answers_given++;
+			}
+			if (download_stale_complete || download_vendor_missing) {
+				static const uint8_t complete[] = { 4, 0x0e, 4, 1, 0, 0xfc, 0 };
+				if (download_vendor_missing) rx_size = 0;
+				memmove(rx + sizeof(complete), rx, rx_size);
+				memcpy(rx, complete, sizeof(complete));
+				rx_size += sizeof(complete);
 			}
 			rx_pos = 0;
 			segments_seen++;
@@ -169,8 +275,8 @@ peer(void)
 	CHECK(rx_cancels == 2 * loopbacks - 1 - loopback, "RX cancelled after probe and between configurations (%u)", rx_cancels);
 	CHECK(engine[0x25c / 4] == (loopbacks % 2 ? 0u : 2u) && engine[0x2ac / 4] == 0,
 	    "CTS/RTS enabled in first/third configuration, CTS ignored in second/fourth");
-	CHECK(engine[0x48 / 4] == (loopbacks <= 2 ? 0x41u : 0x21u) && engine[0x4c / 4] == engine[0x48 / 4],
-	    "16x sampling first, then 32x");
+	CHECK(engine[0x48 / 4] == (loopbacks <= 2 ? 0x21u : 0x41u) && engine[0x4c / 4] == engine[0x48 / 4],
+	    "32x sampling first, then 16x");
 	CHECK(engine[0x268 / 4] == 8 && engine[0x28c / 4] == 8 && !engine[0x26c / 4] &&
 	    !engine[0x280 / 4] && !engine[0x2a4 / 4] && !engine[0x2a8 / 4] &&
 	    (loopback || !engine[0x22c / 4]) && engine[0x294 / 4] == 160, "UART 8N1, loopback disabled for HCI, stale count");
@@ -258,10 +364,18 @@ hakios_test_rd(vm_offset_t address)
 	}
 	if (address >= b->bluetooth.serial_engine && address < b->bluetooth.serial_engine + 0x4000) {
 		unsigned reg = (unsigned)(address - b->bluetooth.serial_engine);
+		if (reg == 0x908 && id_case && pulse_count == 2 && fifo_ready) {
+			if (!h4_count && !strcmp(id_case, "late") && cts_polls++ >= 2) return 3;
+			return id_cts_high ? 3 : 1;
+		}
+		if (reg == 0x908 && fifo_ready && !engine[0x2ac / 4] && pulse_count == 2) {
+			return cts_polls++ < cts_blocked ? 3u : 1u;
+		}
 		if (reg == 0x68) {
 			return wrong_protocol ? 0x100 : 0x200;
 		}
 		if (reg == 0x804) {
+			if (malformed_rx_words) return 1u | (1u << 31) | (7u << 28);
 			unsigned left = rx_size - rx_pos;
 			/* (the last word's valid bytes: 1 to 3, and for a whole word 0 -- or 4, as an engine may say it) */
 			unsigned valid = left % 4 != 0 ? left % 4 : last_word_four ? 4 : 0;
@@ -269,6 +383,15 @@ hakios_test_rd(vm_offset_t address)
 			return left ? (left + 3) / 4 | (1u << 31) | (valid << 28) : 0;
 		}
 		if (reg == 0x780) {
+			if (id_case && h4_count && !id_restore_failed && !segments_seen) {
+				CHECK(!engine[0x25c / 4], "hardware CTS restored before reading the version event");
+				id_cts_high = !strcmp(id_case, "held");
+			}
+			if (malformed_rx_words) {
+				malformed_rx_words--;
+				malformed_rx_reads++;
+				return 0xdeadbeef;
+			}
 			uint32_t word = 0;
 			for (unsigned j = 0; j < 4 && rx_pos < rx_size; j++) {
 				word |= (uint32_t)rx[rx_pos++] << (8 * j);
@@ -333,6 +456,21 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 			known |= allowed[i] == reg;
 		}
 		CHECK(known, "write to defined GENI register %#x", reg);
+		if (id_case && reg == 0x25c && pulse_count == 2 && !engine[0x2ac / 4]) {
+			if (value & 2) {
+				id_masks++;
+				if (!strcmp(id_case, "mask")) return;
+			} else if (h4_count && !strcmp(id_case, "restore")) {
+				id_restore_failed = true;
+				return;
+			}
+		}
+		if (reg == 0x7c && selector_stuck) return;
+		if (reg == 0x4c && div_stuck && value) return;
+		if (reg == 0x7c && !dfs_stuck && (clocks[b->bluetooth.clock_source / 4 + 5] & 1)) {
+			clocks[b->bluetooth.clock_source / 4 + 5] = 1 | ((value & 7) << 1);
+			preset_writes++;
+		}
 		if (reg == 0x618) {
 			engine[0x610 / 4] &= ~value;
 		} else if (reg == 0x648) {
@@ -342,17 +480,56 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 			tx_size = 0;
 			tx_starts++;
 		} else if (reg == 0x604) {
+			if (require_tx_snapshot) {
+				CHECK(strstr(log_text, "before TX cancel: M_IRQ") &&
+				    strstr(log_text, "before TX cancel: M_CMD") &&
+				    strstr(log_text, "before TX cancel: UART pin cfg"), "snapshot before destructive cancel");
+			}
 			CHECK(value == 1u << 2 || value == 1u << 1, "TX cancel or abort");
 			m_cancels += value == 1u << 2;
 			m_aborts += value == 1u << 1;
-			engine[0x610 / 4] |= value == 1u << 2 ? 1u << 4 : 1u << 5;     /* (cancelled, or aborted) */
+			bool stuck = value == 4 ? tx_cancel_stuck : tx_abort_stuck;
+			if (!stuck || tx_ack_busy) engine[0x610 / 4] |= value == 4 ? 1u << 4 : 1u << 5;
+			if (!stuck) engine[0x40 / 4] &= ~1u;
 			fifo_words = 0;
 		} else if (reg == 0x630) {
-			CHECK(value == 1u << 27, "UART RX opcode");
+			CHECK(value == 1u << 27 || (wcn_model && value == ((1u << 27) | (1u << 7))), "UART RX opcode/boot parameter");
 			read_starts++;
+			if (poco_reopen && read_starts == 1) {
+				/* SDM845 qup_uart6_4pin: function 1, 2 mA, input biases only. */
+				static const uint32_t pins[] = { 5, 4, 4, 7 };
+				CHECK(!memcmp(model.cfg + 45, pins, sizeof(pins)), "CTS down, RX idle high before first read");
+			}
+			CHECK(!(engine[0x40 / 4] & (1u << 12)), "previous RX command stopped before restart");
+			CHECK(!poco_reopen || pulse_count != 1, "POCO RX never started between pulses");
+			bool reopening = poco_reopen && pulse_count == 2 && !fifo_ready;
+			if (reopening) {
+				CHECK(now_us() - on_tx_us >= 150000, "POCO RX stayed stopped for the full boot delay");
+				CHECK(value == 0x8000000 && rx_pos == rx_size, "first post-boot read uses clean FIFO mode");
+				rfr_held = engine[0x2ac / 4] == 0x80000002u;
+				CHECK(rfr_held, "RFR held through reopen");
+				/* Active S is possible even with incorrect parameter or DMA readback. */
+				if (reopen_open) value |= 0x80;
+				if (reopen_dma) engine[0x258 / 4] |= 1;
+			}
+			if (!(reopening && reopen_inactive)) engine[0x40 / 4] |= 1u << 12;
+			if (id_case && !strcmp(id_case, "rx") && fifo_ready) engine[0x40 / 4] &= ~(1u << 12);
+			engine[reg / 4] = value;
 		} else if (reg == 0x634) {
 			CHECK(value == 1u << 2 || value == 2, "RX cancel or cleanup abort");
 			rx_cancels += value == 1u << 2;
+			rx_aborts += value == 2;
+			if ((value == 4 && !rx_cancel_stuck) || (value == 2 && !rx_abort_stuck)) engine[0x40 / 4] &= ~(1u << 12);
+			engine[reg / 4] = value;
+		} else if (reg == 0x2ac) {
+			if (wcn_model && pulse_count == 2 && value == 0) {
+				CHECK(engine[0x40 / 4] & (1u << 12), "active RX when RFR becomes ready after power-on");
+				if (poco_reopen) {
+					CHECK(rfr_held, "POCO must not release RFR before FIFO startup");
+					fifo_ready = rx_pos == rx_size && !(engine[0x258 / 4] & 1) && engine[0x630 / 4] == 0x8000000;
+					CHECK(fifo_ready, "RFR released only after clean FIFO reopen");
+				}
+			}
 			engine[reg / 4] = value;
 		} else if (reg == 0x700) {
 			CHECK(fifo_words < 16, "a word written to a full TX FIFO");
@@ -374,6 +551,7 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 	if (address >= b->clocks.gcc && address < b->clocks.gcc + 0x60000) {
 		unsigned reg = (unsigned)(address - b->clocks.gcc);
 		if (reg == b->bluetooth.vote_register || (reg >= b->bluetooth.clock_source && reg <= b->bluetooth.clock_source + 16)) {
+			if (reg != b->bluetooth.vote_register) rcg_writes++;
 			clocks[reg / 4] = reg == b->bluetooth.clock_source && !rcg_stuck ? value & ~1u : value;
 		} else {
 			unexpected++;
@@ -398,16 +576,17 @@ hakios_test_wr(vm_offset_t address, uint32_t value)
 				}
 			}
 			if (power_steps < 7) {
-				unsigned i = power_steps++;
+				static unsigned phase;
+				unsigned i = power_steps;
 				uint32_t base = 0x40000 + i * 0x100;
-				CHECK(rsc.address[0] == base + (i == 6 ? 4 : 0), "supply/RF order %u", i);
-				CHECK(rsc.data[0] == (i == 6 ? 1 : b->bluetooth.supply_mv[i]), "supply/RF value %u", i);
-				if (i != 6) {
-					CHECK(rsc.address[1] == base + 4 && rsc.data[1] == 1, "supply enable");
-					CHECK(rsc.enabled == (b->bluetooth.supplies[i][0] == 'L' ? 7u : 3u), "LDO HPM only");
-					if (rsc.enabled == 7) {
-						CHECK(rsc.address[2] == base + 8 && rsc.data[2] == 7, "HPM mode");
-					}
+				bool ldo = i < 6 && (b->bluetooth.supplies[i][0] == 'L' || b->bluetooth.supplies[i][0] == 'l');
+				unsigned off = i == 6 ? 4 : phase == 0 ? 0 : ldo && phase == 1 ? 8 : 4;
+				unsigned val = off == 0 ? b->bluetooth.supply_mv[i] : off == 8 ? 7 : 1;
+				CHECK(rsc.enabled == 1 && rsc.address[0] == base + off && rsc.data[0] == val,
+				    "serialized voltage/HPM/enable order supply %u phase %u", i, phase);
+				if (++phase == (i == 6 ? 1u : ldo ? 3u : 2u)) {
+					power_steps++;
+					phase = 0;
 				}
 			}
 		}
@@ -448,6 +627,7 @@ static int start_error;
 int
 board_bt_start(const struct board_bt_controller *controller)
 {
+	if (id_case) CHECK(!engine[0x25c / 4] && engine[0x630 / 4] == START && !id_cts_high, "flow restored at handoff");
 	handed = controller;
 	return start_error;
 }
@@ -524,7 +704,8 @@ static void
 run(void)
 {
 	hakios_bt_uart_init();
-	for (unsigned i = 0; i < 3000 && !logged("bt-uart: done"); i++) {
+	/* Four real two-second response budgets, plus setup/rollback. */
+	for (unsigned i = 0; i < 15000 && !logged("bt-uart: done"); i++) {
 		usleep(1000);
 	}
 	CHECK(logged("bt-uart: done"), "worker finished: %s", log_text);
@@ -540,7 +721,7 @@ quiesce(void)
 	CHECK(clocks[b->bluetooth.vote_register / 4] == ((1u << b->bluetooth.votes[0]) | (1u << 30)), "preserved preexisting GCC votes");
 	CHECK(!lock_at_return, "quiesce takes no locks");
 	for (unsigned i = 0; i < 4; i++) {
-		CHECK(!model.cfg[b->bluetooth.uart_pins[i]], "UART pin restored");
+		CHECK(model.cfg[b->bluetooth.uart_pins[i]] == (id_case ? inherited_se6[i] : 0), "UART pin restored");
 	}
 	CHECK(!model.cfg[b->bluetooth.sw_ctrl], "sw-ctrl pin restored");
 	if (!rcg_stuck) {
@@ -560,7 +741,7 @@ packing_and_clock(void)
 	/* Recompute Linux geni_se_config_packing(8, 4, false, true, true):
 	 * start index [9:5], direction [4], length-1 [3:1], final vector stop [0]. */
 	for (unsigned i = 0; i < 4; i++) {
-		uint32_t vector = ((7 + i * 8) << 5) | (7 << 1) | (i == 3);
+		uint32_t vector = ((i * 8) << 5) | (7 << 1) | (i == 3);
 		cfg[i / 2] |= vector << ((i % 2) * 10);
 	}
 	CHECK(engine[0x260 / 4] == cfg[0] && engine[0x264 / 4] == cfg[1] &&
@@ -569,7 +750,7 @@ packing_and_clock(void)
 	CHECK(clocks[cmd + 1] == (1 | 6 << 8 | 2 << 12), "RCG parent/HID/MND");
 	CHECK(clocks[cmd + 2] == 384 && clocks[cmd + 3] == ((~(15625u - 384)) & 0xffff) &&
 	    clocks[cmd + 4] == ((~15625u) & 0xffff), "16-bit M/N/D");
-	CHECK(engine[0x48 / 4] == 0x41u && engine[0x4c / 4] == engine[0x48 / 4], "first configuration uses 16x sampling regardless of wrapper version");
+	CHECK(engine[0x48 / 4] == 0x21u && engine[0x4c / 4] == engine[0x48 / 4], "first configuration uses 32x sampling regardless of wrapper version");
 }
 
 /* the firmware: each file whole and in order, answered as its mode says, then the reset; or none at bt_fw=0 */
@@ -678,6 +859,22 @@ darwins(void)
 	darwins_turn = false;
 }
 
+/* Only startup gets the long wait. Measure from the third byte, excluding
+ * the boot delay, CTS polling and any intervening H4 traffic. */
+static void
+se6_cleanup(const char *scenario)
+{
+	unsigned before = pulse_count;
+	bt_cleanup();
+	if (before == 2) {
+		uint64_t tail = now_us() - cleanup_tx_us;
+		CHECK(pulse_count == 3 && tail < 50000, "%s: expected prompt power-off, %u pulses, %llu us",
+		    scenario, pulse_count, (unsigned long long)tail);
+		fprintf(stderr, "%s: off-to-on %llu us, cleanup TX to return %llu us\n", scenario,
+		    (unsigned long long)(on_tx_us - off_tx_us), (unsigned long long)tail);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -686,8 +883,23 @@ main(int argc, char **argv)
 	    "loopback_garbled", "not_vrm", "missing_resource", "enable_not_ours", "enable_not_gpio", "mv_gpio", "tx_fifo_busy",
 	    "not_an_event", "darwins", "not_darwins", "firmware", "firmware_elf", "firmware_refused", "firmware_missing", "firmware_rom",
 	    "firmware_junk", "firmware_no_reset",
+	    "nvm_download", "nvm_invalid", "nvm_stale_complete", "nvm_stale_refused", "nvm_missing_vendor", "lowercase_power", "wcn_flow", "wcn_no_flow", "wcn_16x", "wcn_rx_abort", "wcn_rx_stuck", "wcn_rx_reopen_stuck", "wcn_off_failure", "wcn_on_failure", "wcn_shutdown_failure", "wcn_rx_error_deadline", "wcn_rx_error_expired",
+	    "wcn_boot_flow", "wcn_boot_stop_stuck", "wcn_poco_pins", "wcn_diag_readonly", "wcn_diag_before_cancel",
+	    "wcn_se6_ready", "wcn_se6_delay", "wcn_se6_busy", "wcn_se6_inactive", "wcn_se6_other_board",
+	    "wcn_se6_stale_open", "wcn_se6_stale_dma",
+	    "wcn_se6_id_ok", "wcn_se6_id_late", "wcn_se6_id_stuck", "wcn_se6_id_mask", "wcn_se6_id_restore",
+	    "wcn_se6_id_wrong", "wcn_se6_id_short", "wcn_se6_id_held", "wcn_se6_id_silent", "wcn_se6_id_rx",
+	    "wcn_se6_clk_static", "wcn_se6_clk_preset", "wcn_se6_clk_none", "wcn_se6_clk_stuck", "wcn_se6_clk_div",
+	    "wcn_se6_clk_selector", "wcn_se6_clk_drift", "wcn_se6_clk_cts_loss", "wcn_se6_clk_restore",
+	    "wcn_discard_partial", "wcn_discard_cached", "wcn_discard_malformed", "wcn_discard_budget", "wcn_discard_stuck",
+	    "wcn_discard_exact", "wcn_discard_cleanup",
+	    "wcn_h4_noise", "wcn_h4_partial", "wcn_h4_noise_budget", "wcn_h4_quiet",
+	    "wcn_loop_clean", "wcn_loop_stale", "wcn_loop_garbled", "wcn_loop_short", "wcn_loop_silent", "wcn_loop_tx_failed", "wcn_loop_stop_stuck",
+	    "wcn_rx_malformed_deadline", "wcn_rx_malformed_expired", "wcn_rx_malformed_recover",
 	    "fifo_narrow", "fifo_shallow", "fifo_four", "rx_shallow", "rx_four", "shortest_version", "short_complete", "other_first",
-	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice" };
+	    "last_word_four", "no_mapping", "clocks_off", "look_clocks_off", "second_bus", "clocks_twice",
+	    "tx_cancel_idle", "tx_abort_idle", "tx_abort_active", "tx_ack_active", "tx_active_guards",
+	    "cleanup_tx_active", "cleanup_rx_active" };
 	if (argc < 2) {
 		for (unsigned i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 			puts(scenarios[i]);
@@ -725,6 +937,433 @@ main(int argc, char **argv)
 	}
 	on_second_bus = !strcmp(scenario, "second_bus");
 	setup();
+	if (!strncmp(scenario, "cleanup_", 8)) {
+		se = b->bluetooth.serial_engine;
+		gcc = b->clocks.gcc;
+		tlmm = b->pins.tlmm;
+		bool rx_active = !strcmp(scenario, "cleanup_rx_active");
+		engine[0x40 / 4] = rx_active ? 1u << 12 : 1;
+		engine[0x48 / 4] = engine[0x4c / 4] = 0x21;
+		tx_abort_stuck = !rx_active;
+		rx_abort_stuck = rx_active;
+		uart_changed = rcg_changed = true;
+		uint32_t before[sizeof(clocks) / sizeof(clocks[0])];
+		memcpy(before, clocks, sizeof(before));
+		in_return = true;
+		bt_cleanup();
+		CHECK(uart_changed && rcg_changed, "uncertain idle retains restoration state");
+		CHECK(engine[0x48 / 4] == 0x21 && engine[0x4c / 4] == 0x21 && !memcmp(before, clocks, sizeof(before)),
+		    "active sequencer keeps clocks and GCC registers untouched");
+		CHECK(logged("clocks and state retained"), "explicit cleanup refusal");
+		tx_abort_stuck = rx_abort_stuck = false;
+		bt_cleanup();
+		CHECK(!uart_changed && !rcg_changed && !engine[0x48 / 4] && !engine[0x4c / 4], "later confirmed stop completes cleanup");
+		CHECK(!lock_at_return, "return cleanup remains lock-free");
+		unsigned before_retry = touches;
+		bt_cleanup();
+		CHECK(touches == before_retry, "successful cleanup is idempotent");
+		fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+		return failures ? 1 : 0;
+	}
+	if (!strncmp(scenario, "tx_cancel_", 10) || !strncmp(scenario, "tx_abort_", 9) ||
+	    !strcmp(scenario, "tx_ack_active") || !strcmp(scenario, "tx_active_guards")) {
+		se = b->bluetooth.serial_engine;
+		gcc = b->clocks.gcc;
+		tlmm = b->pins.tlmm;
+		uart_sampling = 32;
+		engine[0x40 / 4] = 1;
+		if (strcmp(scenario, "tx_active_guards")) {
+			tx_cancel_stuck = strcmp(scenario, "tx_cancel_idle") != 0;
+			tx_abort_stuck = !strcmp(scenario, "tx_abort_active") || !strcmp(scenario, "tx_ack_active");
+			tx_ack_busy = !strcmp(scenario, "tx_ack_active");
+			CHECK(!transmit_failed(), "failed packet never becomes success");
+			CHECK(m_cancels == 1 && m_aborts == (unsigned)tx_cancel_stuck, "abort fallback includes acknowledged-but-active cancel");
+			CHECK((engine[0x40 / 4] & 1u) == (unsigned)tx_abort_stuck, "active state is not fabricated");
+		}
+		if (engine[0x40 / 4] & 1u) {
+			static const uint8_t byte = 0xfc;
+			unsigned commands = tx_starts;
+			uint32_t before[sizeof(engine) / sizeof(engine[0])];
+			memcpy(before, engine, sizeof(engine));
+			CHECK(!transmit(&byte, 1) && !uart_init(32, false) && !wcn_pulse(byte, 115200, 0),
+			    "active TX refuses packet, UART reconfiguration and power-pulse baud change");
+			CHECK(tx_starts == commands && !memcmp(before, engine, sizeof(engine)), "no writes while TX remains active");
+			CHECK(logged("TX still active"), "explicit refusal diagnostic");
+		}
+		fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+		return failures ? 1 : 0;
+	}
+	if (!strcmp(scenario, "lowercase_power")) {
+		static struct hakios_board copy;
+		static char names[8][32];
+		copy = *b;
+		copy.bluetooth.enable_ppid = 0;
+		for (unsigned i = 0; i < copy.bluetooth.supply_count; i++) {
+			snprintf(names[i], sizeof(names[i]), "%s", copy.bluetooth.supplies[i]);
+			if (names[i][0] == 'L') names[i][0] = 'l';
+			copy.bluetooth.supplies[i] = names[i];
+			rail[i] = 0x40000 + i * 0x100;
+		}
+		found = b = &copy;
+		rsc_base = b->rpmh.rsc;
+		rf_clock = 0x40600;
+		CHECK(power_on() && power_steps == 7, "lowercase LDO voltage/HPM/enable sequence completes");
+		fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+		return failures ? 1 : 0;
+	}
+	if (!strncmp(scenario, "wcn_", 4)) {
+		static struct hakios_board copy;
+		copy = *b;
+		copy.bluetooth.enable_ppid = 0;
+		bool se6_case = !strncmp(scenario, "wcn_se6_", 8) || !strcmp(scenario, "wcn_poco_pins");
+		poco_reopen = se6_case && strcmp(scenario, "wcn_se6_other_board");
+		if (poco_reopen) copy.name = "beryllium";
+		if (se6_case) {
+			copy.bluetooth.serial_engine = 0x00898000;
+			copy.bluetooth.clock_source = 0x17754;
+			for (unsigned i = 0; i < 4; i++) copy.bluetooth.uart_pins[i] = 45 + i;
+		}
+		found = b = &copy;
+		se = b->bluetooth.serial_engine;
+		gcc = b->clocks.gcc;
+		tlmm = b->pins.tlmm;
+		wcn_model = true;
+		if (!strncmp(scenario, "wcn_se6_id_", 11)) {
+			id_case = scenario + 11;
+			memcpy(model.cfg + 45, inherited_se6, sizeof(inherited_se6));
+			bool ok = !strcmp(id_case, "ok"), late = !strcmp(id_case, "late");
+			loopback_test = sw_low = true; /* 32x sampling, real worker including loopback */
+			firmware_files();
+			fw[1].size = 32;
+			memcpy(fw[1].file, (uint8_t[32]){ 2, 28, [4] = 17, [6] = 3, [16] = 0xff, [18] = 14,
+			    [19] = 27, [21] = 1, [31] = 0xff }, 32);
+			boot_args = "bt=2";
+			run();
+			CHECK(id_masks == !late && h4_count == (!late && strcmp(id_case, "mask") != 0),
+			    "one admitted query at most: %s", log_text);
+			CHECK((handed != NULL) == ok && segments_seen == (ok ? 6u : 0u), "firmware and handoff gated: %s", log_text);
+			if (ok) {
+				CHECK(logged("SoC id 0x40010214") && logged("the firmware taken") && pulse_count == 2,
+				    "captured version, patch and NVM accepted");
+				darwins_turn = true;
+				/* Even an identical command from Darwin must obey hardware CTS. */
+				CHECK(handed && !handed->send((uint8_t[]){1, 0, 0xfc, 1, 0x19}, 5), "ordinary H4 after handoff");
+			} else {
+				CHECK(pulse_count == 3 && logged("bring-up stopped"), "failed probe powers off once");
+				if (late) CHECK(logged("GETVER withheld"), "CTS lost after admission, before TX");
+				if (!strcmp(id_case, "mask")) CHECK(logged("CTS mask unconfirmed"), "unverified mask withholds TX");
+				if (!strcmp(id_case, "silent")) CHECK(logged("getver response timed out"), "TX done alone is not identification");
+				if (!strcmp(id_case, "rx")) CHECK(logged("hardware flow not ready"), "inactive FIFO receiver prevents handoff");
+				if (!strcmp(id_case, "stuck")) CHECK(m_cancels == 1 && logged("five-byte TX incomplete") &&
+				    logged("TX failed, hardware flow restored"), "bounded TX cancellation and restore");
+				if (!strcmp(id_case, "restore")) CHECK(id_restore_failed && logged("CTS restore unconfirmed"), "fail closed");
+				if (!strcmp(id_case, "held")) CHECK(logged("CTS did not return"), "no firmware with CTS held high");
+				if (!strcmp(id_case, "wrong")) CHECK(logged("unexpected SE6"), "wrong SoC refused");
+				if (!strcmp(id_case, "short")) CHECK(logged("version response too short"), "truncated reply refused");
+			}
+			quiesce();
+			CHECK(pulse_count == 3 && !wcn_powered && !uart_changed && !engine[0x25c / 4], "reversible shutdown");
+			fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+			return failures ? 1 : 0;
+		}
+		if (!strncmp(scenario, "wcn_se6_clk_", 12)) {
+			const char *which = scenario + 12;
+			bool dfs = strcmp(which, "static") != 0, none = !strcmp(which, "none");
+			uint32_t *rcg = clocks + 0x17754 / 4;
+			rcg[5] = dfs ? 3 : 0;
+			rcg[7] = 1; /* level zero is XO, unsuitable */
+			rcg[7+1] = 0x2601;
+			rcg[23+1] = 385;
+			rcg[39+1] = ~(15625u - 385);
+			if (!none) {
+				for (unsigned l = 3; l <= 7; l += 4) {
+					rcg[7+l] = 0x2601;
+					rcg[23+l] = l == 3 ? 1536 : 768;
+					rcg[39+l] = ~(15625u - rcg[23+l]);
+				}
+			}
+			CHECK(!se6_source(0x2701,384,0xc476) && !se6_source(0x2601,0,0) &&
+			    !se6_source(0x3601,384,0xc476) && !se6_source(0x2601,384,0xc475), "reject unknown or inaccurate M/N");
+			CHECK(clocks_on() == !none && (!dfs || !rcg_writes), "DFS never touches static RCG");
+			dfs_stuck = !strcmp(which, "stuck");
+			div_stuck = !strcmp(which, "div");
+			selector_stuck = !strcmp(which, "selector");
+			bool fail = dfs_stuck || div_stuck || selector_stuck;
+			if (!none) CHECK(uart_init(32, false) == !fail, "require active preset, selector and both dividers");
+			if (fail || none) {
+				CHECK(!read_starts && !tx_starts, "unconfirmed source withholds TX and RX");
+			} else if (!strcmp(which, "drift")) {
+				rcg[23+7]++;
+				CHECK(!wcn_power_on(true) && !pulse_count, "changed preset stops before pulse");
+			} else {
+				CHECK(uart_source == (dfs ? 14745600u : 7372800u) && uart_level == (dfs ? 7u : 0u), "lowest exact rate");
+				CHECK(wcn_power_on(true) && engine[0x48/4] == (dfs ? 0x41u : 0x21u), "correct pulse and command rates");
+				static const uint8_t ask[] = {1,0,0xfc,1,0x19};
+				stuck_tx = !strcmp(which, "cts_loss");
+				if (stuck_tx) cts_blocked = 10000;
+				CHECK(transmit(ask, sizeof(ask)) == !stuck_tx && h4_count == 1, "TX completion required");
+				CHECK(logged(stuck_tx ? "five-byte TX incomplete" : "five-byte TX done"), "bounded TX timing");
+				if (!strcmp(which, "restore")) {
+					selector_stuck = true;
+					se6_cleanup(scenario);
+					CHECK(selector_changed && uart_changed && voted(), "retain votes on failed selector restore");
+					selector_stuck = false;
+				}
+			}
+			se6_cleanup(scenario);
+			CHECK(!selector_changed && !uart_changed && engine[0x7c/4] == 1 && !voted(), "restored selector and votes");
+			CHECK(dfs ? !rcg_writes : !preset_writes && rcg_writes == 10, "no cross-mode writes");
+			return failures ? 1 : 0;
+		}
+		if (se6_case) {
+			reopen_inactive = !strcmp(scenario, "wcn_se6_inactive");
+			reopen_open = !strcmp(scenario, "wcn_se6_stale_open");
+			reopen_dma = !strcmp(scenario, "wcn_se6_stale_dma");
+			bool bad_rx = reopen_inactive || reopen_open || reopen_dma;
+			bool busy = !strcmp(scenario, "wcn_se6_busy");
+			cts_blocked = busy ? 1000 : !strcmp(scenario, "wcn_se6_delay") ? 27 : 0;
+			model.input[45] = !busy; /* mismatched TLMM must not decide */
+			CHECK(clocks_on() && uart_init(32, false), "SE6 init with verified source");
+			CHECK(wcn_power_on(true) == (!busy && !bad_rx), "no H4 until FIFO receiver and CTS");
+			CHECK(read_starts == (poco_reopen ? 2u : 3u), "only POCO skips the boot receiver");
+			CHECK(rfr_held == poco_reopen && pulse_count == 2 && !h4_count, "only POCO resynchronizes RFR");
+			if (bad_rx) CHECK(!cts_polls && !fifo_ready && engine[0x2ac/4] == 0x80000002u && logged("SE6 reopen failed"),
+			    "unconfirmed RX stays blocked before CTS admission");
+			else if (busy) CHECK(logged("GETVER withheld") && cts_polls >= 501 && cts_polls <= 503, "bounded timeout");
+			else if (poco_reopen) CHECK(logged("SE6 CTS asserted") && cts_polls == cts_blocked + 2, "wait uses GENI IOS");
+			else {
+				static const uint32_t pins[] = { 4, 5, 7, 4 };
+				CHECK(!memcmp(model.cfg + 45, pins, sizeof(pins)) && engine[0x630 / 4] == 0x8000080,
+				    "same wiring on other board retains original bias and RFR_OPEN");
+				CHECK(!logged("SE6 CTS") && !cts_polls, "other board unaffected");
+				CHECK(send_getver() && h4_count == 1 && !engine[0x25c / 4], "ordinary WCN GETVER keeps CTS enabled");
+			}
+			se6_cleanup(scenario);
+			CHECK(!uart_changed && !wcn_powered && pulse_count == 3, "cleanup at documented sampling");
+			return failures ? 1 : 0;
+		}
+		if (!strncmp(scenario, "wcn_discard_", 12)) {
+			bool stuck = !strcmp(scenario, "wcn_discard_stuck");
+			bool exact = !strcmp(scenario, "wcn_discard_exact");
+			bool cleanup = !strcmp(scenario, "wcn_discard_cleanup");
+			bool budget = exact || cleanup || !strcmp(scenario, "wcn_discard_budget");
+			bool malformed = !strcmp(scenario, "wcn_discard_malformed");
+			engine[0x40 / 4] = 1u << 12;
+			rx_cancel_stuck = rx_abort_stuck = stuck;
+			memset(rx, 0x81, sizeof(rx));
+			rx_size = exact ? 256 : budget ? 260 : 2;
+			if (!strcmp(scenario, "wcn_discard_cached")) { rx_word = 0xfc; rx_left = 1; }
+			if (malformed) malformed_rx_words = 1;
+			bool residual = budget && !exact && !cleanup;
+			CHECK((cleanup ? uart_stop_rx_mode(false) : uart_stop_rx()) == (!stuck && !residual),
+			    "require empty FIFO for restart but allow cleanup after confirmed idle");
+			CHECK(logged("RX FIFO still occupied") == residual, "report residual FIFO before restart");
+			CHECK(rx_pos == (stuck ? 0u : budget ? 256u : 2u), "same bounded discard, no extra FIFO reads");
+			CHECK(!tx_starts && !read_starts && !pulse_count && !h4_count, "diagnostics do not send/restart/power");
+			unsigned lines = 0;
+			for (char *at = log_text; (at = strstr(at, "bt-uart: RX discard +")) != NULL; at++) lines++;
+			CHECK(lines == (stuck ? 0u : budget ? 4u : malformed ? 2u : 1u), "at most four raw-word diagnostics: %u", lines);
+			if (!stuck) {
+				CHECK(!rx_left && !rx_word, "software cache reset after confirmed stop");
+				if (!budget) CHECK(logged("status 0xa0000001 word 0x8181"), "partial-word status/data retained");
+			}
+			if (!strcmp(scenario, "wcn_discard_cached")) CHECK(logged("cached 1 bytes word 0xfc"), "cached bytes reported separately");
+			if (malformed) CHECK(malformed_rx_reads == 1 && logged("status 0xf0000001 word 0xdeadbeef"), "raw malformed metadata not normalized");
+			fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+			return failures ? 1 : 0;
+		}
+		if (!strncmp(scenario, "wcn_h4_", 7)) {
+			bool budget = !strcmp(scenario, "wcn_h4_noise_budget");
+			bool partial = !strcmp(scenario, "wcn_h4_partial");
+			bool quiet = !strcmp(scenario, "wcn_h4_quiet");
+			static const uint8_t packet[] = { 0x81, 0xfd, 0xfc, 4, 0xff, 2, 0, 2 };
+			memcpy(rx, packet, sizeof(packet)); rx_size = partial ? 7 : sizeof(packet);
+			if (budget) { memset(rx, 0x81, 20); rx_size = 20; }
+			uint8_t event[258];
+			int length = receive_event(event, now_us() + 3000, !quiet);
+			CHECK(length == (budget ? -1 : partial ? 0 : 5), "framing/deadline/refusal unchanged");
+			unsigned lines = 0;
+			for (char *at = log_text; (at = strstr(at, "skipping leading byte")) != NULL; at++) lines++;
+			CHECK(lines == (budget ? 16u : quiet ? 1u : 3u), "bounded logging of actual skipped bytes: %u", lines);
+			if (partial) CHECK(logged("H4 incomplete: 4 of 5 event bytes, 3 leading bytes skipped"), "partial event distinguished from silence");
+			if (!budget && !quiet) CHECK(logged("byte 0xfd") && logged("byte 0xfc"), "not only first skipped byte reported");
+			CHECK(!tx_starts && !read_starts && !m_cancels && !rx_cancels, "observation never issues a command");
+			fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+			return failures ? 1 : 0;
+		}
+		if (!strncmp(scenario, "wcn_loop_", 9)) {
+			loopback_test = true;
+			CHECK(uart_init(32, false), "WCN UART configured");
+			if (!strcmp(scenario, "wcn_loop_stale")) {
+				rx[0] = 0xfc; rx_size = 1;
+				rx_word = 0xff; rx_left = 1;
+			}
+			garbled = !strcmp(scenario, "wcn_loop_garbled");
+			loopback_short = !strcmp(scenario, "wcn_loop_short");
+			silent = !strcmp(scenario, "wcn_loop_silent");
+			stuck_tx = !strcmp(scenario, "wcn_loop_tx_failed");
+			rx_cancel_stuck = rx_abort_stuck = !strcmp(scenario, "wcn_loop_stop_stuck");
+			bool same = !(garbled || loopback_short || silent || stuck_tx || rx_abort_stuck);
+			CHECK(uart_loopback() == same, "only fresh byte-exact loopback succeeds");
+			CHECK(!pulse_count && !h4_count && !segments_seen && !handed,
+			    "self-test never powers controller, downloads firmware or publishes service");
+			CHECK(!engine[0x22c / 4], "loopback disabled on every exit");
+			CHECK(tx_starts == !rx_abort_stuck, "uncertain initial stop refuses probe TX");
+			CHECK(read_starts == (rx_abort_stuck ? 1u : same ? 3u : 2u), "RX restarted only after confirmed exact probe");
+			if (!rx_abort_stuck) CHECK(logged(same ? "the same" : "loopback not byte-exact"), "explicit result");
+			fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+			return failures ? 1 : 0;
+		}
+		if (!strcmp(scenario, "wcn_diag_readonly") || !strcmp(scenario, "wcn_diag_before_cancel")) {
+			engine[0x40 / 4] = 1u | (1u << 12);
+			engine[0x25c / 4] = 2;
+			engine[0x2ac / 4] = 0x80000002;
+			rx[0] = 0x04; rx_size = 1;
+			uint32_t before[sizeof(engine) / sizeof(engine[0])];
+			memcpy(before, engine, sizeof(engine));
+			unsigned commands = tx_starts, starts = read_starts;
+			uart_state("snapshot test");
+			CHECK(!memcmp(before, engine, sizeof(engine)) && rx_pos == 0 &&
+			    tx_starts == commands && read_starts == starts && !m_cancels && !rx_cancels,
+			    "snapshot does not write, drain FIFO or issue commands");
+			CHECK(logged("TX_CFG 0x2 RFR 0x80000002") && logged("UART pin cfg") && logged("IO output"), "flow/pin/I/O readbacks logged");
+			if (!strcmp(scenario, "wcn_diag_before_cancel")) {
+				require_tx_snapshot = true;
+				CHECK(!transmit_failed() && m_cancels == 1 && !(engine[0x40 / 4] & 1u), "recovery unchanged");
+			}
+			fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+			return failures ? 1 : 0;
+		}
+		if (!strncmp(scenario, "wcn_rx_malformed_", 17)) {
+			const bool recover = !strcmp(scenario, "wcn_rx_malformed_recover");
+			const bool expired = !strcmp(scenario, "wcn_rx_malformed_expired");
+			malformed_rx_words = recover ? 1 : 1000000;
+			if (recover) { rx[0] = 0x04; rx_size = 1; }
+			uint8_t byte = 0xa5;
+			uint64_t start = now_us();
+			unsigned before = touches;
+			CHECK(receive_byte(&byte, expired ? start - 1 : start + 3000) == recover,
+			    "malformed FIFO honors deadline or recovers to a real byte");
+			CHECK(byte == (recover ? 0x04 : 0xa5) && !rx_left, "malformed bytes never delivered");
+			CHECK(malformed_rx_reads > 0, "malformed word drained");
+			CHECK(now_us() - start < 200000, "malformed FIFO deadline bounded");
+			CHECK(touches - before < (expired ? 10u : 1000u), "bounded malformed MMIO: %u", touches - before);
+			fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+			return failures ? 1 : 0;
+		}
+		if (!strcmp(scenario, "wcn_rx_error_deadline") || !strcmp(scenario, "wcn_rx_error_expired")) {
+			rx_error = true;
+			uint8_t byte = 0xa5;
+			uint64_t start = now_us();
+			const bool expired = !strcmp(scenario, "wcn_rx_error_expired");
+			uint64_t deadline = expired ? start - 1 : start + 3000;
+			unsigned before = touches;
+			CHECK(!receive_byte(&byte, deadline), "persistent error returns no byte");
+			CHECK(byte == 0xa5 && !rx_left, "no fabricated or buffered byte");
+			CHECK(now_us() - start < 200000, "receive deadline honored on error path");
+			CHECK(touches - before < (expired ? 10u : 1000u), "bounded error MMIO iterations: %u", touches - before);
+			unsigned count = 0;
+			for (char *at = log_text; (at = strstr(at, "bt-uart: RX error")) != NULL; at++) count++;
+			CHECK(count > 0 && count <= 4, "bounded error diagnostics: %u", count);
+			fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+			return failures ? 1 : 0;
+		}
+		if (!strcmp(scenario, "wcn_off_failure")) pulse_fail = 0;
+		if (!strcmp(scenario, "wcn_on_failure")) pulse_fail = 1;
+		bool flow = !strcmp(scenario, "wcn_flow");
+		unsigned sampling = !strcmp(scenario, "wcn_16x") ? 16 : 32;
+		CHECK(uart_init(sampling, false), "WCN UART configured");
+		rx_cancel_stuck = !strcmp(scenario, "wcn_rx_abort") || !strcmp(scenario, "wcn_rx_stuck");
+		rx_abort_stuck = !strcmp(scenario, "wcn_rx_stuck");
+		reopen_stuck = !strcmp(scenario, "wcn_rx_reopen_stuck");
+		bool ok = wcn_power_on(flow);
+		CHECK(ok == (pulse_fail < 0 && !rx_abort_stuck), "pulse/RX stop failure propagated");
+		CHECK(pulse_count == (rx_abort_stuck && !reopen_stuck ? 0u : pulse_fail == 0 ? 1u : 2u), "stop before pulses if RX cannot stop initially");
+		if (rx_cancel_stuck) CHECK(rx_aborts == (!rx_abort_stuck ? 2u : 1u), "each cancel timeout attempts abort");
+		if (ok) {
+			CHECK(logged("before power-off pulse: IO output") && logged("after power-off pulse: IO output") &&
+			    logged("after power-on delay, before RX discard: IO output") && logged("after power-on RX reopen: IO output"),
+			    "power sequence boundaries observed without changing command counts");
+			CHECK(engine[0x25c / 4] == (flow ? 0u : 2u), "flow restored after shift-register delay");
+			CHECK(engine[0x2ac / 4] == 0, "RFR automatic after RX restart");
+			CHECK(engine[0x48 / 4] == ((7372800 / (115200 * sampling)) << 4 | 1) && read_starts == 3, "115200 RX active during boot, then reopened");
+			CHECK(engine[0x630 / 4] & UART_RFR_OPEN, "RFR_OPEN remains through bounded GETVER");
+			if (!strcmp(scenario, "wcn_boot_flow") || !strcmp(scenario, "wcn_boot_stop_stuck")) {
+				bool stuck = !strcmp(scenario, "wcn_boot_stop_stuck");
+				rx_cancel_stuck = rx_abort_stuck = stuck;
+				unsigned starts = read_starts;
+				CHECK(wcn_end_boot_rx() == !stuck, "failed stop refuses transition");
+				CHECK(read_starts == starts + !stuck, "no restart after uncertain stop");
+				if (!stuck) CHECK(engine[0x630 / 4] == START, "FIFO backpressure before firmware/Darwin");
+				rx_cancel_stuck = rx_abort_stuck = false;
+			}
+			static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
+			CHECK(controller_send(reset, sizeof(reset)) == 0 && h4_count == 1 && pulse_count == 2,
+			    "Darwin H4 transmitted without unsolicited IBS wake");
+		}
+		if (!strcmp(scenario, "wcn_shutdown_failure")) pulse_fail = 2;
+		in_return = true;
+		hakios_bt_uart_quiesce();
+		in_return = false;
+		bool retained = pulse_fail == 2 || reopen_stuck;
+		bool uart_retained = retained || rx_abort_stuck;
+		CHECK(wcn_powered == retained && uart_changed == uart_retained && !lock_at_return,
+		    "bounded lock-free shutdown; uncertain power-off retains state");
+		CHECK(pulse_count == (rx_abort_stuck && !reopen_stuck ? 0u : pulse_fail == 0 ? 1u : reopen_stuck ? 2u : 3u),
+		    "power off before stopping UART, including failed reopen/uncertain power-on");
+		unsigned n = pulse_count;
+		if (uart_retained) {
+			rx_cancel_stuck = rx_abort_stuck = false;
+			CHECK(wcn_powered == retained && uart_changed, "uncertain cleanup keeps power/UART state for retry");
+		}
+		hakios_bt_uart_quiesce();
+		CHECK(pulse_count == (retained ? n + 1 : n) && !wcn_powered && !uart_changed,
+		    "idempotent quiesce or successful retry after uncertain power-off");
+		n = pulse_count;
+		hakios_bt_uart_quiesce();
+		CHECK(pulse_count == n, "confirmed cleanup stays idempotent");
+		fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+		return failures ? 1 : 0;
+	}
+	if (!strncmp(scenario, "nvm_", 4)) {
+		/* Exercise the production download path without the unrelated power/clock bring-up.
+		 * Its peer handles firmware segments before the legacy UART-startup assertions. */
+		static struct hakios_board copy;
+		uint8_t original[32], expected[32];
+		copy = *b;
+		copy.bluetooth.enable_ppid = 0;
+		copy.bluetooth.nvm = fw[0].name;
+		found = b = &copy;
+		se = b->bluetooth.serial_engine;
+		download_stale_complete = !strcmp(scenario, "nvm_stale_complete") || !strcmp(scenario, "nvm_stale_refused");
+		download_vendor_missing = !strcmp(scenario, "nvm_missing_vendor");
+		if (!strcmp(scenario, "nvm_stale_refused")) refuse_segment = 0;
+		memset(fw[0].file, 0, sizeof(fw[0].file));
+		fw[0].size = 32;
+		fw[0].mode = 0;
+		fw[0].file[0] = 2; fw[0].file[1] = 28;
+		fw[0].file[4] = 17; fw[0].file[6] = 3;
+		fw[0].file[16] = 0xff; fw[0].file[18] = 0x0e;
+		fw[0].file[19] = 27; fw[0].file[21] = !strcmp(scenario, "nvm_invalid") ? 2 : 1;
+		fw[0].file[31] = 0xff;
+		memcpy(original, fw[0].file, sizeof(original));
+		memcpy(expected, original, sizeof(expected));
+		expected[16] = 0x7f; expected[18] = 0; expected[31] = 0xfe;
+		if (!strcmp(scenario, "nvm_invalid")) {
+			CHECK(!download(fw[0].name) && segments_seen == 0, "malformed NVM never transmitted");
+		} else if (refuse_segment == 0 || download_vendor_missing) {
+			CHECK(!download(fw[0].name) && segments_seen == 1, "Command Complete alone is not WCN3990 download success");
+			CHECK(logged(download_vendor_missing ? "no answer within 2 s" : "refused (status 0x5)"),
+			    "vendor result/timeout retained: %s", log_text);
+		} else {
+			CHECK(download(fw[0].name), "normalized NVM downloaded: %s", log_text);
+			CHECK(fw[0].got == sizeof(expected) && !memcmp(fw[0].came, expected, sizeof(expected)),
+			    "controller receives edited copy");
+		}
+		CHECK(!memcmp(fw[0].file, original, sizeof(original)), "RAM disk firmware not modified");
+		fprintf(stderr, "%s %s\n", scenario, failures ? "FAILED" : "ok");
+		return failures ? 1 : 0;
+	}
 	boot_args = "bt=1";
 	if (!strcmp(scenario, "enable_not_ours")) {
 		spmi.map[7] = 0;                /* (only another system's alias of the enable GPIO is left) */
@@ -837,16 +1476,20 @@ main(int argc, char **argv)
 		} else if (shortest_version || short_complete) {
 			CHECK(logged(shortest_version ? "version response too short (5 bytes)" : "version response too short (7 bytes)") &&
 			    logged("bring-up stopped; powering down") && !en.reg[0x44], "a version answer with no version in it: %s", log_text);
-		} else if (silent || stuck_clock || rcg_stuck || stuck_tx || bad_reset || short_version || rx_error || not_an_event) {
+		} else if (silent || stuck_clock || rcg_stuck || stuck_tx || bad_reset || short_version || rx_error || not_an_event || garbled) {
 			CHECK(logged("bring-up stopped; powering down") && !logged("identification complete"), "failure is explicit: %s", log_text);
 			CHECK(!en.reg[0x44], "failure powers down");
+			if (garbled) {
+				CHECK(logged("loopback not byte-exact") && !tx_commands && !segments_seen && !handed,
+				    "corrupt probe blocks controller startup/firmware/handoff");
+			}
 			if (silent) {
 				CHECK(loopbacks == 4 && tx_commands == 4 && logged("reset response timed out"), "silent controller tries all four configurations without getver");
 				CHECK(read_starts == 8 && rx_cancels == 7, "four RX setups, four loopback restarts, seven cancels");
 				CHECK(logged("loopback: 5 of 5 bytes back, the same"), "internal loopback succeeds with silent controller");
 			}
 			if (not_an_event) {
-				CHECK(logged("unexpected H4 packet type 0x2"), "a packet that is not an event is said: %s", log_text);
+				CHECK(logged("skipping leading byte 0x2 before H4 event"), "non-event leading byte is reported, not accepted as a reset: %s", log_text);
 			}
 			if (short_version) {
 				CHECK(logged("version response too short (7 bytes)"), "how short, said: %s", log_text);
@@ -857,12 +1500,7 @@ main(int argc, char **argv)
 			CHECK(!strncmp(scenario, "firmware", 8) || segments_seen == 0, "no firmware sent but at bt=2 (%u segments)", segments_seen);
 			CHECK(!other_first || !logged("too short"), "another command's answer passed over, not taken for the version's: %s", log_text);
 			CHECK(loopbacks == 1 && read_starts == 2 && rx_cancels == 1, "first configuration succeeds after loopback RX restart");
-			if (garbled) {
-				/* (said, and nothing more: the controller may still answer, and it does) */
-				CHECK(logged("loopback: 5 of 5 bytes back\n") && !logged(", the same"), "a changed byte is not the same: %s", log_text);
-			} else {
-				CHECK(logged("loopback: 5 of 5 bytes back, the same"), "all probe bytes echoed intact");
-			}
+			CHECK(logged("loopback: 5 of 5 bytes back, the same"), "all probe bytes echoed intact");
 			if (!strncmp(scenario, "firmware", 8)) {
 				firmware_checks(scenario);
 			}

@@ -19,15 +19,12 @@ extern char log_text[];
 
 /* ---- the hardware's model: the flash module and the temperature alarm ---------------------------- */
 
-#define REG_STATUS1     0x06
-#define REG_STATUS2     0x07
+static uint8_t REG_STATUS1 = 0x06, REG_STATUS2 = 0x07;
 #define REG_RT_STS      0x10
-#define REG_TIMER0      0x3e
-#define REG_ITARGET0    0x42
+static uint8_t REG_TIMER0 = 0x3e, REG_ITARGET0 = 0x42;
 #define REG_MODULE_EN   0x46
-#define REG_IRES        0x49
-#define REG_STROBE0     0x4a
-#define REG_EN_LED      0x4e
+static uint8_t REG_IRES = 0x49, REG_STROBE0 = 0x4a, REG_EN_LED = 0x4e;
+static unsigned model_max_target = 9, model_resolution_mask = 1, model_resolution_value;
 
 static struct spmi_peripheral flash_model, alarm_model;
 static unsigned forbidden_writes;       /* to a register that is not one of the six */
@@ -72,7 +69,8 @@ flash_written(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
 			times_lit++;
 		}
 		/* (channel 0 in 12.5 mA steps, at most Android's code 9: 125 mA) */
-		lit_too_bright |= (p->reg[REG_IRES] & 0x01) || (p->reg[REG_ITARGET0] & 0x7f) > 9;
+		lit_too_bright |= (p->reg[REG_IRES] & model_resolution_mask) != model_resolution_value ||
+		    (p->reg[REG_ITARGET0] & 0x7f) > model_max_target;
 		p->reg[REG_RT_STS] |= 0x10;     /* ramped up */
 	} else {
 		p->reg[REG_RT_STS] &= (uint8_t)~0x10;
@@ -139,6 +137,14 @@ phone(const char *name)
 	if (b == NULL) {
 		return;
 	}
+	if (b->features & HAKIOS_HAS_TORCH_PMI8998) {
+		/* Independent hardware map: do not derive it from the driver's layout table. */
+		REG_STATUS1 = 0x08; REG_STATUS2 = 0x09;
+		REG_TIMER0 = 0x40; REG_ITARGET0 = 0x43;
+		REG_IRES = 0x47; REG_STROBE0 = 0x49; REG_EN_LED = 0x4c;
+		model_max_target = 19;
+		model_resolution_mask = model_resolution_value = 3;
+	}
 	spmi.core = b->spmi.core;
 	spmi.cnfg = b->spmi.cnfg;
 	spmi.channels = b->spmi.channels;
@@ -152,7 +158,7 @@ phone(const char *name)
 	spmi_channel(12, &alarm_model, 3);
 	spmi_channel(20, &flash_model, spmi.ee);
 	flash_model.reg[0x04] = 0x18;           /* a flash LED module */
-	flash_model.reg[0x05] = 0x07;           /* of four channels */
+	flash_model.reg[0x05] = b->features & HAKIOS_HAS_TORCH_PMI8998 ? 0x03 : 0x07;
 	flash_model.reg[REG_STROBE0] = 0x24;    /* as a boot loader may leave it: a hardware strobe */
 	flash_model.reg[REG_TIMER0] = 0x8f;     /* ... and the safety timer on */
 	flash_model.reg[REG_IRES] = 0x0f;       /* ... and the fine resolution on every channel */
@@ -163,7 +169,7 @@ static void
 never(void)
 {
 	CHECK(forbidden_writes == 0, "%u writes to registers that are not the module's six", forbidden_writes);
-	CHECK(highest_target <= 9, "a current code of %u, above Android's 9 (125 mA)", highest_target);
+	CHECK(highest_target <= model_max_target, "a current code of %u, above the ceiling %u", highest_target, model_max_target);
 	CHECK(!lit_too_bright, "lit with a resolution or a target that is not Android's");
 	CHECK(alarm_model.writes == 0, "%u writes to the temperature alarm", alarm_model.writes);
 	CHECK(spmi.elsewhere == 0, "%u accesses where nothing of the arbiter is", spmi.elsewhere);
@@ -238,7 +244,7 @@ look_only(void)
 	WAIT_FOR(logged("torch: done"), 5000);
 	CHECK(logged("channel 20 is the PM8350C's flash LED module (0x2ee00); written by system 0, which is us"),
 	    "the module's channel that is this system's: %s", log_text);
-	CHECK(logged("a flash LED module of four channels, as Android's driver expects"), "its type is read");
+	CHECK(logged("the board's flash LED module"), "its type is read");
 	CHECK(logged("the PMIC's temperature alarm (subtype 0x9) says 0: stage 0 (all is well)"), "the alarm is read");
 	CHECK(logged("torch: 0x00: 00 00 00 00 18 07 00 00") && words_after("torch: 0x00:") == 32 && words_after("torch: 0xe0:") == 32,
 	    "the module's 256 registers, 32 a line: %s", log_text);
@@ -840,10 +846,114 @@ off_by_default(void)
 	CHECK(spmi.transfers == 0, "... at the run's end either");
 }
 
+static void
+pmi_look(void)
+{
+	phone("phone-flash");
+	boot_args = "torch=1";
+	hakios_torch_init();
+	WAIT_FOR(logged("torch: done"), 5000);
+	CHECK(logged("the board's flash LED module") && logged("subtype 0x3"), "PMI8998 identified: %s", log_text);
+	CHECK(spmi.writes == 0, "read-only probe writes nothing");
+	never();
+}
+
+static void
+pmi_light(void)
+{
+	phone("phone-flash");
+	flash_model.reg[REG_STROBE0] = 0x26; /* hardware strobe, edge trigger, unrelated high bit */
+	boot_args = "torch=2 torch_secs=1";
+	hakios_torch_init();
+	WAIT_FOR(lit_now(), 5000);
+	CHECK(lit_now(), "PMI8998 lit: %s", log_text);
+	CHECK(spmi_get(&flash_model, REG_ITARGET0) == 19 && (spmi_get(&flash_model, REG_IRES) & 3) == 3,
+	    "100 mA in 5 mA steps");
+	CHECK(spmi_get(&flash_model, REG_STROBE0) == 0x21 && (spmi_get(&flash_model, REG_TIMER0) & 0x80) == 0,
+	    "software strobe, level trigger, active high; unrelated bits preserved; torch timer off");
+	CHECK((spmi_get(&flash_model, REG_IRES) & 0x0c) == 0x0c, "other channel's resolution preserved");
+	WAIT_FOR(logged("torch: done"), 5000);
+	CHECK(times_lit == 1, "lit once");
+	dark_at_the_end();
+	never();
+}
+
+static void
+pmi_fault(void)
+{
+	phone("phone-flash");
+	boot_args = "torch=3";
+	hakios_torch_init();
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 5000);
+	ask_for(1000);
+	WAIT_FOR(lit_now(), 5000);
+	CHECK(lit_now(), "lit before the fault");
+	/* PMI8998's bit 7 is battery current limiting, not in PM8350C's fault mask. */
+	spmi_set(&flash_model, REG_STATUS2, 0x80);
+	WAIT_FOR(logged("torch: done"), 5000);
+	CHECK(!lit_now() && logged("trouble while lit"), "PMI-only fault switches the light off: %s", log_text);
+	refused(1000);
+	dark_at_the_end();
+	never();
+}
+
+static void
+pmi_wrong_subtype(void)
+{
+	phone("phone-flash");
+	flash_model.reg[0x05] = 0x07;
+	boot_args = "torch=2";
+	hakios_torch_init();
+	WAIT_FOR(logged("torch: done"), 5000);
+	CHECK(logged("NOT WHAT WAS EXPECTED") && spmi.writes == 0, "wrong layout never written");
+	never();
+}
+
+static void
+pmi_quiesce(void)
+{
+	phone("phone-flash");
+	boot_args = "torch=3";
+	hakios_torch_init();
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 5000);
+	ask_for(0xffffffffu);
+	WAIT_FOR(lit_now(), 5000);
+	CHECK(lit_now(), "lit before shutdown");
+	dark_at_the_end();
+	never();
+}
+
+static void
+pmi_hot(void)
+{
+	phone("phone-flash");
+	battery_c = 45;
+	boot_args = "torch=2 torch_secs=1";
+	hakios_torch_init();
+	WAIT_FOR(logged("torch: done"), 5000);
+	CHECK(logged("not lit: the battery is at 45 C") && times_lit == 0, "PMI8998's conservative cutoff retained");
+	never();
+}
+
+static void
+pmi_limits(void)
+{
+	phone("phone-flash");
+	boot_args = "torch=3 torch_max_s=9999";
+	hakios_torch_init();
+	WAIT_FOR(logged("THE LIGHT IS DARWIN'S"), 5000);
+	CHECK(max_secs == 120, "PMI8998 hard maximum retained");
+	dark_at_the_end();
+	never();
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
+		{ "pmi_look", pmi_look }, { "pmi_light", pmi_light }, { "pmi_fault", pmi_fault },
+		{ "pmi_wrong_subtype", pmi_wrong_subtype }, { "pmi_quiesce", pmi_quiesce },
+		{ "pmi_hot", pmi_hot }, { "pmi_limits", pmi_limits },
 		{ "off_by_default", off_by_default }, { "look_only", look_only }, { "light_once", light_once }, { "another_chip", another_chip },
 		{ "for_darwin", for_darwin },
 		{ "fault_while_lit", fault_while_lit }, { "module_fault", module_fault }, { "channel_fault", channel_fault },

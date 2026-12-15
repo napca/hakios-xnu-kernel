@@ -1,7 +1,7 @@
 /*
- * The flashlight: the flash LED module of a PM8350C ("qcom,pm8350c-flash-led", four channels), the
- * rear flash LED on its channel 0. Where the module and the PMIC's temperature alarm are on SPMI is
- * the board's torch { }. The numbers below were found on the first phone, from Android's device tree, the vendor's
+ * The flashlight: the flash LED module of a PM8350C (four channels) or PMI8998 (three),
+ * the rear white flash LED on channel 0. Where the module and temperature alarm are on SPMI is
+ * the board's torch { }. The PM8350C numbers below were found on the first phone, from Android's device tree, the vendor's
  * driver for it (drivers/leds/leds-qti-flash.c of the phone vendor's open kernel) and
  * what Android does when its own flashlight is switched on (its LED class devices read, nothing
  * written by us):
@@ -37,12 +37,13 @@
  *              then off, every write read back
  *   torch=3    ... no light at the start; the light for Darwin until the run ends: /dev/hakios-torch
  *              takes a level of 0 to 1000 (a 32-bit number; thousandths of Android's current, 0
- *              off) and the module is set to it -- never above Android's 125 mA; a read gives
+ *              off) and the module is set to it -- never above 125 mA (PM8350C) or 100 mA (PMI8998); a read gives
  *              what is lit now
  *
- * Limits, whatever asks: Android's current at most; with the boot-arg torch_max_s=N (1 to 3600),
- * the light on for N s at a time at most, after which it stays off until it is asked for anew (0,
- * then more). Without it no time limit (torch=2: 2 s), as Android's torch has none (its safety timer
+ * Limits, whatever asks: the layout's current ceiling at most. Boot-arg torch_max_s=N limits
+ * each activation to N seconds (PM8350C: 1..3600, default unlimited; PMI8998: 1..120,
+ * default 30, with 0 also selecting that default). Afterward it stays off until asked for anew (0,
+ * then more). PM8350C without it has no time limit (torch=2: 2 s), as Android's torch has none (its safety timer
  * is the flash's, off for the torch, as here) nor Darwin's: the 30 s this once had by default put the
  * light out under a lock screen button that still showed it on (29.11). While it is on, ten times a
  * second, the module's fault and over-temperature flags, the PMIC's temperature alarm and the
@@ -58,6 +59,10 @@
  * over-temperature flags here. Any of the rest, a read that fails or a write that does not read
  * back: the light goes off and stays off for the rest of the run. At the run's end (and on a panic's
  * way out) it goes off.
+ *
+ * PMI8998 uses the Fajita driver's map (Linux leds-qcom-flash.c, mvflash_3ch_pmi8998_regs),
+ * its 100 mA ceiling, 45 C battery cutoff, and 30 s default / 120 s maximum on-time.
+ * The selected layout must match the module's type and subtype before any write.
  *
  * Register layouts: Linux drivers/spmi/spmi-pmic-arb.c (the arbiter, versions 5 to 8, through
  * board/spmi.h, which knows where each version has a peripheral's write channel in "chnls": 0x10000
@@ -138,8 +143,8 @@ struct peripheral {
 	vm_offset_t     write;          /* its write channel, mapped (only the flash module's) */
 };
 /* (which peripherals of which PMIC: the board's torch { }, at the start; 0x2ee and 0x20a where the PM8350C is slave 2) */
-static struct peripheral flash = { .name = "the PM8350C's flash LED module" };
-static struct peripheral alarm = { .name = "the PM8350C's temperature alarm" };
+static struct peripheral flash = { .name = "the flash LED module" };
+static struct peripheral alarm = { .name = "the PMIC's temperature alarm" };
 
 static struct hakios_spmi arb;
 static uint8_t alarm_subtype;
@@ -200,34 +205,49 @@ spmi_read_once(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t
 #define FLASH_REVISION1         0x00
 #define FLASH_TYPE              0x04            /* 0x18: a flash LED module */
 #define FLASH_SUBTYPE           0x05            /* 0x07: four channels */
-#define FLASH_STATUS1           0x06            /* a channel open or shorted */
-#define FLASH_STATUS2           0x07
+#define FLASH_STATUS1           layout->status1
+#define FLASH_STATUS2           layout->status2
 #define  STATUS2_OTST1          0x20            /* over-temperature, the first and the second threshold */
 #define  STATUS2_OTST2          0x10
 #define  STATUS2_VPH_LOW        0x01            /* the supply drooped */
 #define FLASH_INT_RT_STS        0x10
 #define  RT_STS_FAULT           0x01            /* open, short, or its supply not ready */
-#define FLASH_SAFETY_TIMER0     0x3e            /* [7] on */
-#define FLASH_ITARGET0          0x42            /* [6:0]: (code + 1) x the resolution */
+#define FLASH_SAFETY_TIMER0     layout->timer
+#define FLASH_ITARGET0          layout->target
 #define FLASH_MODULE_EN         0x46            /* [7] */
-#define FLASH_IRESOLUTION       0x49            /* a bit per channel: 0 12.5 mA, 1 5 mA */
-#define FLASH_STROBE_CTRL0      0x4a            /* [6:4] hardware strobe's kind, [2] hardware strobe */
-#define FLASH_EN_LED_CTRL       0x4e            /* a bit per channel */
+#define FLASH_IRESOLUTION       layout->resolution
+#define FLASH_STROBE_CTRL0      layout->strobe
+#define FLASH_EN_LED_CTRL       layout->enable
 #define FLASH_OTST2_CFG1        0x78
 #define FLASH_OTST1_CFG1        0x7a
 
 #define ALARM_SUBTYPE           0x05            /* 0x08: the first generation, 0x09 the second */
 #define ALARM_STATUS            0x08            /* the over-temperature stage: [1:0] (first generation) or [6:4] */
 
-#define ANDROID_TORCH_MA        125             /* led:torch_0 while Android's flashlight is on */
-#define IRES_UA                 12500           /* its resolution ("qcom,ires-ua") */
-#define ANDROID_ITARGET         9               /* round(125000 / 12500) - 1: the most ever written */
-#define WARM_BATTERY_C          48              /* the light forbidden from here (Android: 48 C, thermal-normal.conf) */
-#define COOLED_BATTERY_C        46              /* ... until it is at this again (Android: 46 C) */
+#define ANDROID_TORCH_MA        layout->milliamps
+#define IRES_UA                 layout->step_ua
+#define ANDROID_ITARGET         (ANDROID_TORCH_MA * 1000 / IRES_UA - 1)
+#define WARM_BATTERY_C          layout->warm_c
+#define COOLED_BATTERY_C        layout->cooled_c
 
-static const uint8_t writable_regs[] = {
-	FLASH_SAFETY_TIMER0, FLASH_ITARGET0, FLASH_MODULE_EN, FLASH_IRESOLUTION, FLASH_STROBE_CTRL0, FLASH_EN_LED_CTRL,
+/* Shared lifecycle and shutdown, different register maps. PMI8998 uses Fajita's conservative
+ * 100 mA ceiling (not its DT's 500 mA maximum); never copy another board's SPMI addresses. */
+static const struct torch_layout {
+	uint8_t subtype, status1, status2, timer, target, resolution, strobe, enable;
+	uint8_t resolution_mask, resolution_value, strobe_mask, strobe_value, fault_mask;
+	unsigned milliamps, step_ua;
+	int warm_c, cooled_c;
+	unsigned default_max_secs, max_secs;
+} pm8350c = {
+	0x07, 0x06, 0x07, 0x3e, 0x42, 0x49, 0x4a, 0x4e,
+	0x01, 0x00, 0x74, 0x00, STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW, 125, 12500,
+	48, 46, 0, 3600,
+}, pmi8998 = {
+	0x03, 0x08, 0x09, 0x40, 0x43, 0x47, 0x49, 0x4c,
+	0x03, 0x03, 0x07, 0x01, 0xff, 100, 5000,
+	45, 43, 30, 120,
 };
+static const struct torch_layout *layout;
 
 static void
 give_up(const char *why)
@@ -266,6 +286,9 @@ put(uint8_t reg, uint8_t value)
 	uint8_t back = 0xff;
 	bool allowed = false;
 
+	const uint8_t writable_regs[] = {
+		FLASH_SAFETY_TIMER0, FLASH_ITARGET0, FLASH_MODULE_EN, FLASH_IRESOLUTION, FLASH_STROBE_CTRL0, FLASH_EN_LED_CTRL,
+	};
 	for (size_t i = 0; i < sizeof(writable_regs); i++) {
 		allowed |= writable_regs[i] == reg;
 	}
@@ -399,7 +422,7 @@ trouble(void)
 		return "a read of the flags that failed";
 	}
 	stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
-	if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & (STATUS2_OTST1 | STATUS2_OTST2 | STATUS2_VPH_LOW)) || stage != 0) {
+	if ((rt & RT_STS_FAULT) || status1 != 0 || (status2 & layout->fault_mask) || stage != 0) {
 		uint8_t more[8] = { 0 }, latched[2] = { 0 };
 
 		(void)spmi_read(&flash, 0x06, more, 8);
@@ -442,7 +465,8 @@ static bool configured, lit;
 static bool
 configure(void)
 {
-	if (!configured && put_bits(FLASH_STROBE_CTRL0, 0x74, 0x00) && put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00)) {
+	if (!configured && put_bits(FLASH_STROBE_CTRL0, layout->strobe_mask, layout->strobe_value) &&
+	    put_bits(FLASH_SAFETY_TIMER0, 0x80, 0x00)) {
 		configured = true;
 	}
 	return configured;
@@ -467,7 +491,8 @@ light(uint32_t permille)
 		give_up("trouble before the light");
 		return false;
 	}
-	if (!configure() || !put_bits(FLASH_IRESOLUTION, 0x01, 0x00) || !put_bits(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
+	if (!configure() || !put_bits(FLASH_IRESOLUTION, layout->resolution_mask, layout->resolution_value) ||
+	    !put_bits(FLASH_ITARGET0, 0x7f, (uint8_t)code)) {
 		return false;
 	}
 	if (!lit) {
@@ -601,7 +626,7 @@ serve(void)
 		say("torch: /dev/hakios-torch cannot be made\n");
 		return;
 	}
-	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most Android's %u mA, %u s at a "
+	say("torch: THE LIGHT IS DARWIN'S (/dev/hakios-torch) from here on, until the run ends: at most %u mA, %u s at a "
 	    "time (0: no limit)\n", ANDROID_TORCH_MA, max_secs);
 	while (!broken) {
 		uint32_t want = wanted;
@@ -712,7 +737,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	say("torch: the module says type %#x, subtype %#x, revision %#x%s\n", id[0], id[1], revision,
-	    id[0] == 0x18 && id[1] == 0x07 ? ": a flash LED module of four channels, as Android's driver expects" : ": NOT WHAT WAS EXPECTED");
+	    id[0] == 0x18 && id[1] == layout->subtype ? ": the board's flash LED module" : ": NOT WHAT WAS EXPECTED");
 	show_registers();
 	if (alarm.found && get(&alarm, ALARM_SUBTYPE, &alarm_subtype) && get(&alarm, ALARM_STATUS, &alarm_status)) {
 		uint8_t stage = alarm_subtype == 0x08 ? alarm_status & 0x03 : (alarm_status >> 4) & 0x07;
@@ -722,7 +747,7 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 	} else {
 		alarm.found = false;
 	}
-	if (id[0] != 0x18 || id[1] != 0x07 || level < 2) {
+	if (id[0] != 0x18 || id[1] != layout->subtype || level < 2) {
 		goto out;
 	}
 	if (!flash.writable) {
@@ -730,8 +755,12 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	flash.write = hakios_spmi_map_write(&arb, flash.channel);
+	max_secs = layout->default_max_secs;
 	PE_parse_boot_argn("torch_max_s", &max_secs, sizeof(max_secs));
-	max_secs = max_secs > 3600 ? 3600 : max_secs;
+	if (layout == &pmi8998 && max_secs == 0) {
+		max_secs = layout->default_max_secs;
+	}
+	max_secs = max_secs > layout->max_secs ? layout->max_secs : max_secs;
 	if (level == 2) {
 		uint32_t secs = 2;
 		uint64_t until;
@@ -739,8 +768,8 @@ torch_thread(__unused void *parameter, __unused wait_result_t result)
 
 		PE_parse_boot_argn("torch_secs", &secs, sizeof(secs));
 		secs = secs < 1 ? 1 : max_secs != 0 && secs > max_secs ? max_secs : secs > 120 ? 120 : secs;
-		say("torch: the light ON at Android's %u mA (ITARGET %u, 12.5 mA steps) for %u s\n", ANDROID_TORCH_MA, ANDROID_ITARGET,
-		    secs);
+		say("torch: the light ON at the board's conservative %u mA (ITARGET %u, %u uA steps) for %u s\n",
+		    ANDROID_TORCH_MA, ANDROID_ITARGET, IRES_UA, secs);
 		if ((why = too_warm()) != NULL) {
 			note("not lit: %s", why);
 		} else if (light(1000)) {
@@ -783,9 +812,9 @@ hakios_torch_init(void)
 	if (!PE_parse_boot_argn("torch", &level, sizeof(level)) || level == 0) {
 		return;
 	}
-	if (!hakios_board_has(HAKIOS_HAS_TORCH_PM8350C)) {
+	if (!hakios_board_has(HAKIOS_HAS_TORCH_PM8350C | HAKIOS_HAS_TORCH_PMI8998)) {
 		/* every address below is one phone's: not on a board that does not say it is wired the same */
-		say("torch: disabled: this board's board.dts lists no \"torch-pm8350c\"\n");
+		say("torch: disabled: this board's board.dts lists no \"torch-pm8350c\" or \"torch-pmi8998\"\n");
 		level = 0;
 		return;
 	}
@@ -801,6 +830,8 @@ hakios_torch_init(void)
 	}
 	flash.id = hakios_board()->torch.flash;
 	alarm.id = hakios_board()->torch.temp_alarm;
+	layout = hakios_board_has(HAKIOS_HAS_TORCH_PMI8998) ? &pmi8998 : &pm8350c;
+	flash.name = layout == &pmi8998 ? "the PMI8998's flash LED module" : "the PM8350C's flash LED module";
 	level = level > 3 ? 3 : level;
 	if (kernel_thread_start(torch_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

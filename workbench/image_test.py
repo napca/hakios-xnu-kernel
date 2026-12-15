@@ -429,6 +429,32 @@ class Diff(Sandbox):
 
 
 class Personalize(Sandbox):
+    def test_compact_identity_is_checked_before_personalizing(self):
+        self.build()
+        tree = self.dir / 'DeviceTree.bin'
+        tree.write_bytes(device_tree())
+        good = image.identity_blob(tree)
+        compact = self.dir / 'identity.bin'
+        original = (self.out / 'zeta.payload').read_bytes()
+        for malformed in (b'IDNT', b'IDNT' + bytes(68), good[:-1], good + b'\0'):
+            compact.write_bytes(malformed)
+            code, _ = self.tool('personalize', str(self.out / 'zeta.payload'), '--identity', str(compact))
+            self.assertIn('identity:', str(code))
+            self.assertEqual((self.out / 'zeta.payload').read_bytes(), original)
+            self.assertFalse((self.out / 'zeta-mine.payload').exists())
+        compact.write_bytes(good)
+        code, said = self.tool('personalize', str(self.out / 'zeta.payload'), '--identity', str(compact))
+        self.assertEqual(code, 0, said)
+        entries = dict(image.payload_entries((self.out / 'zeta-mine.payload').read_bytes()))
+        self.assertEqual(entries['identity'], good)
+
+    def test_converted_identity_must_also_meet_loader_limits(self):
+        # A valid raw tree can still describe too much data for the loader.
+        tree = self.dir / 'DeviceTree.bin'
+        tree.write_bytes(device_tree(model=b'x' * 32768 + b'\0'))
+        with self.assertRaisesRegex(SystemExit, 'identity: expected a compact IDNT blob'):
+            image.identity_blob(tree)
+
     def test_a_payload_given_the_identity_of_an_ipsw(self):
         self.build()
         tree = self.dir / 'DeviceTree.bin'

@@ -12,11 +12,11 @@
  *   - an ELF file (.mbn, the newer chips' patch): sent as it is, every segment answered;
  *   - either goes in segments of at most 243 bytes, each the vendor command 0xfc00 with the sub-command 0x1e (TLV
  *     request), the segment's length, and the segment; the controller answers each with a vendor event (0xff) whose
- *     response type is that sub-command and whose status is 0 -- or with a Command Complete of 0xfc00, status 0 --
+ *     response type is 0x04 (not the request byte 0x1e) and whose status is 0 -- or with a Command Complete of 0xfc00, status 0 --
  *     unless the download mode says it leaves that answer out; the last segment is answered whatever the mode says.
  *
- * The NVM is sent as it is: Linux changes two of its tags to turn on the controller's in-band sleep and a faster UART,
- * which board/bt_uart.c, at 115200 baud without that sleep protocol, does not want.
+ * WCN3990 NVM transport tags are normalized for the polled UART: 115200 baud, in-band sleep
+ * and deep sleep disabled (as in Fajita's WCN3990 driver). Other controllers retain their own NVM.
  */
 #ifndef BOARD_BT_QCA_H
 #define BOARD_BT_QCA_H
@@ -27,6 +27,7 @@
 
 #define BT_QCA_SEGMENT          243u    /* the most a segment carries */
 #define BT_QCA_TLV_REQUEST      0x1e    /* the sub-command of 0xfc00 that carries a segment */
+#define BT_QCA_TLV_RESPONSE     0x04    /* EDL_TVL_DNLD_RES_EVT: the vendor download response */
 #define BT_QCA_OPCODE           0xfc00u /* EDL: Qualcomm's vendor command */
 #define BT_QCA_COMMAND_MOST     (4 + 2 + BT_QCA_SEGMENT)        /* a segment's H4 command, whole */
 
@@ -96,16 +97,76 @@ bt_qca_identify(const uint8_t *data, uint32_t size)
 	case 2:
 		f.kind = BT_QCA_NVM;
 		return f;
+	case 4:
+		/* WCN3990 stock NVM: Bluetooth first, optionally FM second. Validate
+		 * both envelopes; FM bytes are opaque and must remain unchanged. */
+		if (length != size - 4 || length < 4 || (bt_qca_le32(data + 4) & 0xff) != 2) {
+			return f;
+		}
+		uint32_t bt_length = bt_qca_le32(data + 4) >> 8;
+		if (bt_length == 0 || bt_length > length - 4) {
+			return f;
+		}
+		uint32_t remaining = length - 4 - bt_length;
+		if (remaining != 0) {
+			const uint8_t *fm = data + 8 + bt_length;
+			if (remaining < 4 || (bt_qca_le32(fm) & 0xff) != 3 ||
+			    (bt_qca_le32(fm) >> 8) != remaining - 4 || remaining == 4) {
+				return f;
+			}
+		}
+		f.kind = BT_QCA_NVM;
+		return f;
 	default:
 		return f;
 	}
+}
+
+/* Validate every tag before changing any byte. A malformed file must not be partly edited
+ * or sent with stock sleep/baud settings. Only the caller's writable copy is changed. */
+static inline bool
+bt_qca_nvm_polled(uint8_t *data, uint32_t size)
+{
+	uint32_t at = 4, length, end;
+	if (bt_qca_identify(data, size).kind != BT_QCA_NVM) {
+		return false;
+	}
+	if (data[0] == 4) {
+		at = 8;
+	}
+	length = bt_qca_le32(data + at - 4) >> 8;
+	end = at + length;
+	for (uint32_t pos = at; pos < end;) {
+		uint32_t id, n;
+		if (end - pos < 12) {
+			return false;
+		}
+		id = data[pos] | (uint32_t)data[pos + 1] << 8;
+		n = data[pos + 2] | (uint32_t)data[pos + 3] << 8;
+		if (n > end - pos - 12 || (id == 17 && n < 3) || (id == 27 && n < 1)) {
+			return false;
+		}
+		pos += 12 + n;
+	}
+	for (uint32_t pos = at; pos < end;) {
+		uint32_t id = data[pos] | (uint32_t)data[pos + 1] << 8;
+		uint32_t n = data[pos + 2] | (uint32_t)data[pos + 3] << 8;
+		if (id == 17) {
+			data[pos + 12] &= (uint8_t)~0x80; /* in-band sleep off */
+			data[pos + 14] = 0;             /* 115200 baud */
+		} else if (id == 27) {
+			data[pos + 12] &= (uint8_t)~1;  /* deep sleep off */
+		}
+		pos += 12 + n;
+	}
+	return true;
 }
 
 /* How many segments a file of SIZE bytes goes in */
 static inline uint32_t
 bt_qca_segments(uint32_t size)
 {
-	return (size + BT_QCA_SEGMENT - 1) / BT_QCA_SEGMENT;
+	return size / BT_QCA_SEGMENT + (size % BT_QCA_SEGMENT != 0);
 }
 
 /*
@@ -115,11 +176,13 @@ bt_qca_segments(uint32_t size)
 static inline unsigned
 bt_qca_segment(uint8_t *command, unsigned room, const uint8_t *data, uint32_t size, uint32_t number)
 {
-	uint32_t at = number * BT_QCA_SEGMENT, length;
+	uint32_t at, length;
 
-	if (number >= bt_qca_segments(size)) {
+	if (command == NULL || data == NULL || number >= bt_qca_segments(size)) {
 		return 0;
 	}
+	/* A valid segment starts below size, so this multiplication cannot wrap. */
+	at = number * BT_QCA_SEGMENT;
 	length = size - at < BT_QCA_SEGMENT ? size - at : BT_QCA_SEGMENT;
 	if (room < 6 + length) {
 		return 0;
@@ -138,7 +201,8 @@ bt_qca_segment(uint8_t *command, unsigned room, const uint8_t *data, uint32_t si
 static inline bool
 bt_qca_answered(uint8_t mode, uint32_t size, uint32_t number)
 {
-	return mode == BT_QCA_ANSWERS_ALL || mode == BT_QCA_NO_COMPLETE || number + 1 >= bt_qca_segments(size);
+	uint32_t count = bt_qca_segments(size);
+	return number < count && (mode == BT_QCA_ANSWERS_ALL || mode == BT_QCA_NO_COMPLETE || number == count - 1);
 }
 
 /*
@@ -148,8 +212,11 @@ bt_qca_answered(uint8_t mode, uint32_t size, uint32_t number)
 static inline int
 bt_qca_segment_answer(const uint8_t *event, unsigned n)
 {
-	if (n >= 6 && event[0] == 4 && event[1] == 0xff && event[2] >= 3 && event[3] == 0x00 && event[4] == BT_QCA_TLV_REQUEST) {
-		return event[5] == 0 ? 1 : -1;          /* a vendor event: response to a request, of the TLV request */
+	if (event == NULL || n < 3 || event[0] != 4 || n != 3u + event[2]) {
+		return 0;
+	}
+	if (n == 6 && event[1] == 0xff && event[3] == 0x00 && event[4] == BT_QCA_TLV_RESPONSE) {
+		return event[5] == 0 ? 1 : -1;          /* vendor response, not the outgoing request type */
 	}
 	if (n >= 7 && event[0] == 4 && event[1] == 0x0e && event[2] >= 4 && event[4] == (uint8_t)BT_QCA_OPCODE &&
 	    event[5] == (uint8_t)(BT_QCA_OPCODE >> 8)) {

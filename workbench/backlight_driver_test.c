@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "fakekernel.h"
+#include "spmi_model.h"
 
 extern char log_text[];
 
@@ -129,6 +130,7 @@ model_trigger(void)
 uint32_t
 hakios_test_rd(vm_offset_t a)
 {
+	if (spmi_model_has(a)) return spmi_model_rd(a);
 	if (a >= DSI_BASE && a < DSI_BASE + 0x400) {
 		m.accesses++;
 		switch (a - DSI_BASE) {
@@ -168,6 +170,10 @@ hakios_test_wr(vm_offset_t a, uint32_t v)
 	const uint32_t status_bits = 0x1u | 0x100u | 0x400u | 0x1000u | 0x4000u | 0x10000u | 0x100000u | 0x1000000u |
 	    0x10000000u | 0x40000000u;
 
+	if (spmi_model_has(a)) {
+		spmi_model_wr(a, v);
+		return;
+	}
 	if (a >= DSI_BASE && a < DSI_BASE + 0x400) {
 		m.accesses++;
 		m.writes++;
@@ -235,6 +241,10 @@ ml_io_map(vm_offset_t phys, vm_size_t size __unused)
 
 /* ---- the driver, and the board table it reads (arch/arm64/boot/dts/, through tools/boards.py) -------------- */
 
+static pthread_mutex_t bus_lock = PTHREAD_MUTEX_INITIALIZER;
+void hakios_spmi_lock(void) { pthread_mutex_lock(&bus_lock); }
+void hakios_spmi_unlock(void) { pthread_mutex_unlock(&bus_lock); }
+
 #include "board/board.c"
 #define HAKIOS_MMIO_TEST 1
 #include "board/backlight.c"
@@ -283,6 +293,99 @@ phone(const char *name, bool video)
 	c.ahb = 0x80000000;                     /* off */
 	c.gdsc_offset = strcmp(name, "phone-cmd") == 0 ? 0x3000 : 0x1004;
 	c.ahb_offset = strcmp(name, "phone-cmd") == 0 ? 0x2080 : 0x1050;
+}
+
+static void
+wled_phone(void)
+{
+	board = "beryllium";
+	const struct hakios_board *b = hakios_board();
+	spmi.core = b->spmi.core;
+	spmi.cnfg = b->spmi.cnfg;
+	spmi.channels = b->spmi.channels;
+	spmi.ee = b->spmi.ee;
+	spmi.observer = b->spmi.observer + 0x10000 * spmi.ee;
+	boot_args = "backlight=2 bl_level=600";
+}
+
+static struct spmi_peripheral sink = { .id = 0x3d9 };
+
+static void
+wled_look_only(void)
+{
+	wled_phone();
+	boot_args = "backlight=1";
+	spmi_channel(7, &sink, spmi.ee);
+	sink.reg[0x56] = 0x80;
+	sink.reg[0x57] = 0xff;
+	sink.reg[0x58] = 7;
+	hakios_backlight_init();
+	hakios_backlight_quiesce();
+	CHECK(spmi.transfers && !spmi.writes && !spmi.denied && !wled_write_base, "probe must only read");
+	CHECK(!strcmp(get_string("backend"), "none"), "no live backend after probe");
+}
+
+static void
+wled_foreign(void)
+{
+	wled_phone();
+	spmi_channel(1, &sink, spmi.ee + 1);
+	sink.reg[0x56] = 0x80;
+	hakios_backlight_init();
+	CHECK(!spmi.denied && !wled_write_base && !strcmp(get_string("backend"), "none"), "no attempt through another owner");
+}
+
+static void
+wled_lifecycle(void)
+{
+	wled_phone();
+	spmi_channel(1, &sink, spmi.ee + 1);
+	spmi_channel(7, &sink, spmi.ee);
+	for (unsigned i = 0; i < 4; i++) {
+		sink.reg[0x56 + 16*i] = 0x80 + i;
+		sink.reg[0x57 + 16*i] = 255 - i;
+		sink.reg[0x58 + 16*i] = 7 - i;
+	}
+	hakios_backlight_init();
+	WAIT_FOR(get("raw") == 1343, 1000);
+	CHECK(get("raw") == 1343 && spmi_get(&sink, 0x47) == 15, "DFS boot level latched");
+	for (unsigned i = 0; i < 4; i++) {
+		CHECK(spmi_get(&sink, 0x56 + 16*i) == i && spmi_get(&sink, 0x57 + 16*i) == 0x3f &&
+		    spmi_get(&sink, 0x58 + 16*i) == 5, "manual brightness on string %u", i);
+	}
+	set("power", 0);
+	WAIT_FOR(get("raw") == 0, 1000);
+	CHECK(get("raw") == 0, "screen dark");
+	hakios_backlight_quiesce();
+	for (unsigned i = 0; i < 4; i++) {
+		CHECK(spmi_get(&sink, 0x56 + 16*i) == 0x80 + i && spmi_get(&sink, 0x57 + 16*i) == 255 - i &&
+		    spmi_get(&sink, 0x58 + 16*i) == 7 - i, "restore string %u including CABC", i);
+	}
+	unsigned writes = spmi.writes;
+	CHECK(!apply(700), "late worker cannot overwrite restore");
+	hakios_backlight_quiesce();
+	CHECK(spmi.writes == writes && !spmi.denied && !spmi.elsewhere, "no further writes or bad bus access");
+}
+
+static void
+lose_next_write(struct spmi_peripheral *p, uint8_t reg, uint8_t value)
+{
+	p->reg[reg] = value;
+	spmi.drop_writes = 1;
+	p->written = NULL;
+}
+
+static void
+wled_partial_start(void)
+{
+	wled_phone();
+	spmi_channel(7, &sink, spmi.ee);
+	sink.reg[0x56] = 0x85;
+	sink.reg[0x66] = 0x84;
+	sink.written = lose_next_write;
+	hakios_backlight_init();
+	CHECK(!strcmp(get_string("backend"), "none") && !wled_write_base, "failed start retired");
+	CHECK(sink.reg[0x56] == 0x85 && sink.reg[0x66] == 0x84, "CABC changes rolled back");
 }
 
 static void
@@ -941,6 +1044,8 @@ main(int argc, char **argv)
 		{ "no_range", no_range }, { "lowest_is_dark", lowest_is_dark }, { "one_byte_too_few", one_byte_too_few },
 		{ "least_significant_first", least_significant_first }, { "held_by_the_thermal_cap", held_by_the_thermal_cap },
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
+		{ "wled_look_only", wled_look_only }, { "wled_foreign", wled_foreign },
+		{ "wled_lifecycle", wled_lifecycle }, { "wled_partial_start", wled_partial_start },
 	};
 
 	if (argc < 2) {

@@ -1,0 +1,4 @@
+# Opt-in RAM-only iOS16.5 restore initialization, requires aks_keys=1.
+# Stock launchd still runs keybagd --init and validates the resulting bag.
+/hakios/bin/aks_restore
+exec /sbin/launchd.darwin

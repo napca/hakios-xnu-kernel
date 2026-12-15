@@ -15,15 +15,18 @@ extern char log_text[];
 static char started[1024];
 #define STARTS(name) void name(void); void name(void) { strcat(started, #name " "); }
 STARTS(hakios_bt_uart_init)
+STARTS(hakios_usb_init)
 STARTS(hakios_bt_wcn6750_init) STARTS(hakios_hid_init)
 STARTS(hakios_scmi_perf_init)
 STARTS(hakios_input_init) STARTS(hakios_cpufreq_init) STARTS(hakios_virtio_input_init) STARTS(hakios_fts_init)
 STARTS(hakios_ft5x06_init)
+STARTS(hakios_novatek_init)
 STARTS(hakios_goodix_init) STARTS(hakios_prof_start) STARTS(hakios_buttons_init) STARTS(hakios_rtc_init) STARTS(hakios_battery_init)
 STARTS(hakios_ufs_init) STARTS(hakios_net_init) STARTS(hakios_adreno_init) STARTS(hakios_backlight_init)
 STARTS(hakios_thermal_init) STARTS(hakios_wifi_init) STARTS(hakios_adsp_init) STARTS(hakios_mpss_init) STARTS(hakios_audio_init)
 STARTS(hakios_virtio_sound_init) STARTS(hakios_speaker_init) STARTS(hakios_haptic_init) STARTS(hakios_imu_init) STARTS(hakios_torch_init)
 STARTS(hakios_camera_init) STARTS(hakios_virtio_blk_init) STARTS(hakios_sparse_init) STARTS(hakios_apfs_check_init)
+STARTS(mi8_audio_sink_init) STARTS(mi8_rproc_init) STARTS(hakios_firmware_probe)
 
 /* a kernel of a fragment that leaves the GPU, two of the touch screens' drivers, the modem and QEMU's disk out */
 #define CONFIG_ADRENO_A6XX      0
@@ -32,6 +35,8 @@ STARTS(hakios_camera_init) STARTS(hakios_virtio_blk_init) STARTS(hakios_sparse_i
 #define CONFIG_MODEM_SM7325     0
 #define CONFIG_VIRTIO_BLK       0
 #define CONFIG_APFS_CHECK       0
+#define CONFIG_QCOM_UFS         0
+#define CONFIG_USB_DWC3_SDM845  0
 #define KCONFIG_OFF             "TOUCH_GOODIX TOUCH_FT5X06 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"
 #define KCONFIG_MADE_OF         "test.config"
 
@@ -53,9 +58,10 @@ off_is_not_started(void)
 	boot_args = "";
 	hakios_drivers_init();
 	CHECK(strstr(started, "hakios_adreno_init") == NULL && strstr(started, "hakios_mpss_init") == NULL &&
-	    strstr(started, "hakios_virtio_blk_init") == NULL && strstr(started, "hakios_apfs_check_init") == NULL,
-	    "the GPU, the modem and the disk image not started: %s", started);
-	CHECK(strstr(started, "hakios_wifi_init") != NULL && strstr(started, "hakios_ufs_init") != NULL &&
+	    strstr(started, "hakios_virtio_blk_init") == NULL && strstr(started, "hakios_apfs_check_init") == NULL &&
+	    strstr(started, "hakios_usb_init") == NULL,
+	    "the GPU, the modem, USB and the disk image not started: %s", started);
+	CHECK(strstr(started, "hakios_wifi_init") != NULL && strstr(started, "hakios_ufs_init") == NULL &&
 	    strstr(started, "hakios_cpufreq_init") != NULL && strstr(started, "hakios_bt_uart_init") != NULL,
 	    "the others are: %s", started);
 	CHECK(logged("kconfig: made of test.config, without TOUCH_GOODIX TOUCH_FT5X06 ADRENO_A6XX MODEM_SM7325 VIRTIO_BLK APFS_CHECK"),
@@ -94,12 +100,23 @@ touch_driver_kept(void)
 	CHECK(strstr(started, "hakios_fts_init") != NULL && !logged("touch:"), "started, nothing said: %s / %s", started, log_text);
 }
 
+static void
+firmware_without_ufs(void)
+{
+	board = "phone-video";
+	boot_args = "firmware_probe=1 mi8rp_step=8 mi8rp_mss=6 mi8rp_wlfw=4 mi8rp_lx=1 wifi=1 wifi_lx=2 audio=5 bt=7 adreno=9";
+	hakios_drivers_init();
+	CHECK(started[0] == 0, "UFS compiled out: neither probe nor ANY peripheral is entered: %s", started);
+	CHECK(logged("firmware probe not run"), "not run is explicit: %s", log_text);
+}
+
 int
 main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
 		{ "off_is_not_started", off_is_not_started }, { "touch_driver_left_out", touch_driver_left_out },
 		{ "touch_i2c_driver_left_out", touch_i2c_driver_left_out }, { "touch_driver_kept", touch_driver_kept },
+		{ "firmware_without_ufs", firmware_without_ufs },
 	};
 
 	if (argc < 2) {

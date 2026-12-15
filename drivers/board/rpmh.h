@@ -59,8 +59,8 @@ struct hakios_rpmh_layout {
  * written to at all.
  */
 static inline const char *
-hakios_rpmh_send_with(vm_offset_t tcs, struct hakios_rpmh_layout l, const uint32_t *address, const uint32_t *data,
-    unsigned count)
+hakios_rpmh_send_with_wait(vm_offset_t tcs, struct hakios_rpmh_layout l, const uint32_t *address, const uint32_t *data,
+    unsigned count, bool spin)
 {
 	uint32_t irq_enable;
 	bool done = false;
@@ -74,7 +74,7 @@ hakios_rpmh_send_with(vm_offset_t tcs, struct hakios_rpmh_layout l, const uint32
 		if (i > RPMH_TRIES) {
 			return RPMH_SAYS_BUSY;
 		}
-		sleep_us(100);
+		if (spin) spin_us(100); else sleep_us(100);
 	}
 	wr(tcs + l.control, rd(tcs + l.control) & ~TCS_CONTROL_TRIGGER);
 	wr(tcs + l.control, rd(tcs + l.control) & ~TCS_CONTROL_ENABLE);
@@ -92,7 +92,7 @@ hakios_rpmh_send_with(vm_offset_t tcs, struct hakios_rpmh_layout l, const uint32
 	for (int i = 0; i < RPMH_TRIES && !done; i++) {
 		done = (rd(tcs + TCS_IRQ_STATUS) & 1) != 0;
 		if (!done) {
-			sleep_us(100);
+			if (spin) spin_us(100); else sleep_us(100);
 		}
 	}
 	wr(tcs + l.control, rd(tcs + l.control) & ~TCS_CONTROL_TRIGGER);
@@ -102,6 +102,13 @@ hakios_rpmh_send_with(vm_offset_t tcs, struct hakios_rpmh_layout l, const uint32
 	wr(tcs + TCS_IRQ_CLEAR, 1);
 	wr(tcs + TCS_IRQ_ENABLE, irq_enable);
 	return done ? NULL : RPMH_SAYS_NO_ANSWER;
+}
+
+static inline const char *
+hakios_rpmh_send_with(vm_offset_t tcs, struct hakios_rpmh_layout l, const uint32_t *address, const uint32_t *data,
+    unsigned count)
+{
+	return hakios_rpmh_send_with_wait(tcs, l, address, data, count, false);
 }
 
 /* the same through a sequencer of version 2 (every chip before SM8845): `tcs' is the sequencer plus tcs_offset */

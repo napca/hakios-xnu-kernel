@@ -728,8 +728,9 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
                 d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
                 d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel * a.texture->samples());
                 d.dword[3] = 0;
-                d.dword[4] = gmem->base[kt.fbTarget - 1u];
-                d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
+                const uint64_t gmemAddr = a6xx::gmemBase() + gmem->base[kt.fbTarget - 1u];
+                d.dword[4] = uint32_t(gmemAddr);
+                d.dword[5] = (d.dword[5] & A6XX_TEX_CONST_5_DEPTH__MASK) | uint32_t(gmemAddr >> 32);
                 for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
             }
             memcpy(out->texWords[t], d.dword, sizeof d.dword);
@@ -1226,7 +1227,7 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         event(stream, CACHE_INVALIDATE);
         reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
         stream.waitForIdle();
-        for (const RegWrite& w : kStaticState) reg(stream, w.reg, w.value);
+        for (const RegWrite& w : kStaticState) reg(stream, w.reg, staticRegValue(w));
         {
             uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
             stream.packet(CP_SET_DRAW_STATE, w, 3);
@@ -1887,7 +1888,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
                  {0, uint32_t(address), uint32_t(address >> 32), A6XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(pm.perFiber), uint32_t(pm.address),
                   uint32_t(pm.address >> 32), A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(pm.perSp) | (pm.perWave ? A6XX_SP_CS_PVT_MEM_SIZE_PERWAVEMEMLAYOUT : 0u)});
             reg(sPrograms, regHwStackOffset, A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(pm.perSp));
-            loadIndirect(sPrograms, s, ST6_SHADER, 0, std::min(s.k.instrlen, kInstrCacheSize), address);
+            loadIndirect(sPrograms, s, ST6_SHADER, 0, std::min(s.k.instrlen, instrCacheSize()), address);
             if (s.k.numImmediates != 0) {
                 static thread_local std::vector<uint32_t> imm;
                 imm.assign(s.k.immediates, s.k.immediates + s.k.numImmediates);
@@ -2411,6 +2412,9 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
     // the bins: a stray write there would show, not hang the colour cache above them)
     GmemPlan p;
     p.samples = S;
+    // Every attachment must use the same active-chip extent. Mixing A630's
+    // colour shares with A635's depth/stencil extent overlaps their bins.
+    const uint32_t gmemTop = gmemCcuColorOffset();
     uint32_t before = 0;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         const Attachment a = attachmentOf(pass, i);
@@ -2420,21 +2424,21 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why, uint32_t
             p.unplanned |= 1u << i;
             continue;
         }
-        p.base[i] = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.base[i] = uint32_t(uint64_t(gmemTop) * before / bytes) & ~0x3fffu;
         before += p.bpp[i];
-        p.room[i] = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.base[i];
+        p.room[i] = (uint32_t(uint64_t(gmemTop) * before / bytes) & ~0x3fffu) - p.base[i];
     }
     if (depthBpp != 0) {
         p.depthBpp = depthBpp;
-        p.depthBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.depthBase = uint32_t(uint64_t(gmemTop) * before / bytes) & ~0x3fffu;
         before += depthBpp;
-        p.depthRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.depthBase;
+        p.depthRoom = (uint32_t(uint64_t(gmemTop) * before / bytes) & ~0x3fffu) - p.depthBase;
     }
     if (stencilBpp != 0) {
         p.stencilBpp = stencilBpp;
-        p.stencilBase = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.stencilBase = uint32_t(uint64_t(gmemTop) * before / bytes) & ~0x3fffu;
         before += stencilBpp;
-        p.stencilRoom = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.stencilBase;
+        p.stencilRoom = (uint32_t(uint64_t(gmemTop) * before / bytes) & ~0x3fffu) - p.stencilBase;
     }
     const uint32_t whole[4] = {0, 0, W - 1, H - 1};
     p.square = square;
@@ -2503,7 +2507,7 @@ bool gmemTiles(GmemPlan* plan, const uint32_t area[4]) {
 }
 
 bool gmemShare(GmemPlan* plan, uint32_t touched) {
-    const uint32_t top = kGmemCcuColorOffset & ~0x3fffu;
+    const uint32_t top = gmemCcuColorOffset() & ~0x3fffu;
     bool changed = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (plan->bpp[i] == 0) continue;
@@ -2667,7 +2671,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     const auto [W, H] = windowOf(pass);
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
-    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
+    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem(gmemCcuColorOffset()));
     // the event blit's state common to every load and store (event_blit_setup): over the render area in granules
     // (tu6_emit_blit_scissor with align), single-sampled
     const uint32_t bx1 = std::min(alignUp(plan.area[2] + 1, kGmemAlignW), alignUp(W, kGmemAlignW)) - 1;
@@ -3209,7 +3213,7 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
     // (the program the draw before had, in this stream: its invalidate and preloads left out -- programPart)
     static thread_local std::vector<uint32_t> program;
     programPart(w, &program);
-    const bool sameProgram = !program.empty() && program == regs.program;
+    bool sameProgram = !program.empty() && program == regs.program;
     to.packet(pm4::kNop, nullptr, 0);
     for (size_t i = 0; i < w.size();) {
         pm4::Header h = render::ownHeader(w[i]);
@@ -3230,12 +3234,15 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
         } else {
             switch (h.opcode) {
             case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:
-            case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_DRAW_INDIRECT_MULTI: case CP_WAIT_REG_MEM:
+            case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_WAIT_REG_MEM:
             case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM:
             case pm4::kMemcpy: case pm4::kWaitMemWrites: case pm4::kWaitForMe:
                 break;
             default:
+                // CP_DRAW_INDIRECT_MULTI also belongs here: it overwrites VFD_INDEX_OFFSET and
+                // VFD_INSTANCE_START_OFFSET from runtime arguments, outside the type-4 shadow.
                 regs.clear();   // (CP_SET_DRAW_STATE and the like: what the registers hold is no longer known here)
+                sameProgram = false; // later invalidates/preloads cannot rely on the program from before this packet
                 forgot = true;
                 break;
             }

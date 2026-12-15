@@ -1,0 +1,174 @@
+--- a/ce.c
++++ b/ce.c
+@@ -139,1 +139,1 @@ ath10k_ce_src_ring_read_index_from_ddr
+-	return ce->vaddr_rri[ce_id] & CE_DDR_RRI_MASK;
++	return READ_ONCE(ce->vaddr_rri[ce_id]) & CE_DDR_RRI_MASK;
+@@ -251,1 +251,1 @@ ath10k_ce_dest_ring_read_index_from_ddr
+-	return (ce->vaddr_rri[ce_id] >> CE_DDR_DRRI_SHIFT) &
++	return (READ_ONCE(ce->vaddr_rri[ce_id]) >> CE_DDR_DRRI_SHIFT) &
+@@ -490,1 +490,1 @@ _ath10k_ce_send_nolock_64
+-	struct ce_desc_64 *desc, sdesc;
++	struct ce_desc_64 *desc, sdesc = { 0 };
+@@ -499,1 +499,2 @@ _ath10k_ce_send_nolock_64
+-	if (test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags))
++	if (!lx_pool_dma_available() ||
++	    test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags))
+@@ -506,4 +507,3 @@ _ath10k_ce_send_nolock_64
+-	if (ar->hw_params.rri_on_ddr)
+-		sw_index = ath10k_ce_src_ring_read_index_from_ddr(ar, ce_state->id);
+-	else
+-		sw_index = src_ring->sw_index;
++	/* Hardware progress does not retire the callback's context. Only
++	 * software completion returns a descriptor to the producer. */
++	sw_index = src_ring->sw_index;
+@@ -548,2 +548,3 @@ _ath10k_ce_send_nolock_64
+ 	if (!(flags & CE_SEND_FLAG_GATHER)) {
++		dma_wmb(); /* publish the whole gather before the doorbell */
+ 		if (ar->hw_params.shadow_reg_support)
+@@ -703,1 +704,3 @@ __ath10k_ce_rx_post_buf_64
++	if (!lx_pool_dma_available())
++		return -ESHUTDOWN;
+ 	desc->addr = __cpu_to_le64(paddr);
+@@ -709,2 +712,3 @@ __ath10k_ce_rx_post_buf_64
+ 	write_index = CE_RING_IDX_INCR(nentries_mask, write_index);
++	dma_wmb();
+ 	ath10k_ce_dest_ring_write_index_set(ar, ctrl_addr, write_index);
+@@ -817,7 +821,6 @@ _ath10k_ce_completed_recv_next_nolock_64
+-	struct ce_desc_64 sdesc;
+ 	u16 nbytes;
+-
+-	/* Copy in one go for performance reasons */
+-	sdesc = *desc;
+-
+-	nbytes = __le16_to_cpu(sdesc.nbytes);
++
++	if (!lx_pool_dma_available())
++		return -ESHUTDOWN;
++
++	nbytes = __le16_to_cpu(READ_ONCE(desc->nbytes));
+@@ -833,1 +836,7 @@ _ath10k_ce_completed_recv_next_nolock_64
++	if (sw_index == dest_ring->write_index ||
++	    !dest_ring->per_transfer_context[sw_index]) {
++		lx_pool_retire_dma();
++		return -EIO;
++	}
++	dma_rmb();
+ 	desc->nbytes = 0;
+@@ -842,5 +851,2 @@ _ath10k_ce_completed_recv_next_nolock_64
+-	/* Copy engine 5 (HTT Rx) will reuse the same transfer context.
+-	 * So update transfer context all CEs except CE5.
+-	 */
+-	if (ce_state->id != 5)
+-		dest_ring->per_transfer_context[sw_index] = NULL;
++	/* SNOC unmaps and delivers CE5 packets, then posts fresh buffers. */
++	dest_ring->per_transfer_context[sw_index] = NULL;
+@@ -1069,21 +1075,14 @@ _ath10k_ce_completed_send_next_nolock_64
+-	if (src_ring->hw_index == sw_index) {
+-		/*
+-		 * The SW completion index has caught up with the cached
+-		 * version of the HW completion index.
+-		 * Update the cached HW completion index to see whether
+-		 * the SW has really caught up to the HW, or if the cached
+-		 * value of the HW index has become stale.
+-		 */
+-
+-		read_index = ath10k_ce_src_ring_read_index_get(ar, ctrl_addr);
+-		if (read_index == 0xffffffff)
+-			return -ENODEV;
+-
+-		read_index &= nentries_mask;
+-		src_ring->hw_index = read_index;
+-	}
+-
+-	if (ar->hw_params.rri_on_ddr)
+-		read_index = ath10k_ce_src_ring_read_index_get(ar, ctrl_addr);
+-	else
+-		read_index = src_ring->hw_index;
++	if (!lx_pool_dma_available())
++		return -ESHUTDOWN;
++
++	/* Sample once under ce_lock. Reject backwards or unpublished progress
++	 * before masking, caching or returning any outstanding context. */
++	read_index = ath10k_ce_src_ring_read_index_get(ar, ctrl_addr);
++	if (read_index > nentries_mask ||
++	    CE_RING_DELTA(nentries_mask, sw_index, read_index) >
++	    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index)) {
++		lx_pool_retire_dma();
++		return read_index == 0xffffffff ? -ENODEV : -EIO;
++	}
++	dma_rmb();
++	src_ring->hw_index = read_index;
+@@ -1367,1 +1366,18 @@ ath10k_ce_init_src_ring
++	u32 read, write;
++
++	if (!lx_pool_dma_available())
++		return -ESHUTDOWN;
+ 	nentries = roundup_pow_of_two(attr->src_nentries);
++	/* No contexts exist for an inherited transfer. Never fold an
++	 * invalid index into the new ring or erase it on uncertain state. */
++	read = ath10k_ce_read32(ar, ctrl_addr + ar->hw_ce_regs->current_srri_addr);
++	write = ath10k_ce_src_ring_write_index_get(ar, ctrl_addr);
++	if ((ar->hw_params.rri_on_ddr && (ce_state->attr_flags & CE_ATTR_DIS_INTR) &&
++	     (!ce->vaddr_rri ||
++	      ath10k_ce_src_ring_read_index_from_ddr(ar, ce_id) != read)) ||
++	    nentries != src_ring->nentries || read >= nentries || read != write) {
++		lx_pool_retire_dma();
++		return -EIO;
++	}
++	src_ring->sw_index = src_ring->hw_index = read;
++	src_ring->write_index = write;
+@@ -1376,7 +1392,1 @@ ath10k_ce_init_src_ring
+-	src_ring->sw_index = ath10k_ce_src_ring_read_index_get(ar, ctrl_addr);
+-	src_ring->sw_index &= src_ring->nentries_mask;
+-	src_ring->hw_index = src_ring->sw_index;
+-
+-	src_ring->write_index =
+-		ath10k_ce_src_ring_write_index_get(ar, ctrl_addr);
+-	src_ring->write_index &= src_ring->nentries_mask;
++	dma_wmb();
+@@ -1408,1 +1418,16 @@ ath10k_ce_init_dest_ring
++	u32 read, write;
++
++	if (!lx_pool_dma_available())
++		return -ESHUTDOWN;
+ 	nentries = roundup_pow_of_two(attr->dest_nentries);
++	read = ath10k_ce_read32(ar, ctrl_addr + ar->hw_ce_regs->current_drri_addr);
++	write = ath10k_ce_dest_ring_write_index_get(ar, ctrl_addr);
++	if ((ar->hw_params.rri_on_ddr && (ce_state->attr_flags & CE_ATTR_DIS_INTR) &&
++	     (!ce->vaddr_rri ||
++	      ath10k_ce_dest_ring_read_index_get(ar, ctrl_addr) != read)) ||
++	    nentries != dest_ring->nentries || read >= nentries || read != write) {
++		lx_pool_retire_dma();
++		return -EIO;
++	}
++	dest_ring->sw_index = read;
++	dest_ring->write_index = write;
+@@ -1417,5 +1442,1 @@ ath10k_ce_init_dest_ring
+-	dest_ring->sw_index = ath10k_ce_dest_ring_read_index_get(ar, ctrl_addr);
+-	dest_ring->sw_index &= dest_ring->nentries_mask;
+-	dest_ring->write_index =
+-		ath10k_ce_dest_ring_write_index_get(ar, ctrl_addr);
+-	dest_ring->write_index &= dest_ring->nentries_mask;
++	dma_wmb();
+@@ -1931,3 +1951,0 @@ ath10k_ce_alloc_rri
+-	u32 value;
+-	u32 ctrl1_regs;
+-	u32 ce_base_addr;
+@@ -1943,13 +1961,4 @@ ath10k_ce_alloc_rri
+-	ath10k_ce_write32(ar, ar->hw_ce_regs->ce_rri_low,
+-			  lower_32_bits(ce->paddr_rri));
+-	ath10k_ce_write32(ar, ar->hw_ce_regs->ce_rri_high,
+-			  (upper_32_bits(ce->paddr_rri) &
+-			  CE_DESC_ADDR_HI_MASK));
+-
+-	for (i = 0; i < CE_COUNT; i++) {
+-		ctrl1_regs = ar->hw_ce_regs->ctrl1_regs->addr;
+-		ce_base_addr = ath10k_ce_base_address(ar, i);
+-		value = ath10k_ce_read32(ar, ce_base_addr + ctrl1_regs);
+-		value |= ar->hw_ce_regs->upd->mask;
+-		ath10k_ce_write32(ar, ce_base_addr + ctrl1_regs, value);
+-	}
++	/* Allocation is private until SNOC has checked every pipe. Both
++	 * halves must start out of range, including on a zeroed arena. */
++	for (i = 0; i < CE_COUNT; i++)
++		WRITE_ONCE(ce->vaddr_rri[i], ~0U);

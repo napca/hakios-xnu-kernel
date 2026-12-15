@@ -62,6 +62,7 @@ TEST(c_api_copy_and_callbacks) {
     arcturus_engine_close(d);
     CHECK(arcturus_engine_open() == nullptr);      // no kernel GPU on this machine
     CHECK(arcturus_engine_chip_known(0x06030500));  // this phone's
+    CHECK(arcturus_engine_chip_known(0x06030001));  // POCO F1's Adreno 630 survives the engine rename
     CHECK(arcturus_engine_chip_known(0));           // a kernel that does not say
     CHECK(!arcturus_engine_chip_known(0x06060000)); // another Adreno: the tables here would hang it
     CHECK(strlen(arcturus_engine_error()) > 0);
@@ -646,6 +647,22 @@ TEST(c_api_program_and_draw) {
     // and with a viewport and a scissor given, the second triangle, a strip
     p = arcturus_engine_program_new_bitcode(vsBc.data(), vsBc.size(), fsBc.data(), fsBc.size(), 70);
     CHECK(p != nullptr);
+    // Full-state diagnostic through the public API, immediate and deferred. Every draw must still complete.
+    for (int deferred : {0, 1}) {
+        arcturus_engine_queue_set_deferred(q, deferred);
+        cb = arcturus_engine_cb_new(q);
+        arcturus_engine_cb_set_dedup_regs(cb, 0);
+        auto loaded = pass;
+        loaded.load_action = 1;
+        for (unsigned draw = 0; draw < 3; draw++)
+            CHECK_EQ(arcturus_engine_cb_draw(cb, p, draw ? &loaded : &pass, nullptr, nullptr, 3, 0, 3, 1,
+                                        nullptr, nullptr, 0, nullptr, nullptr, 0), 0);
+        arcturus_engine_cb_commit(cb, nullptr, nullptr);
+        arcturus_engine_cb_wait(cb);
+        CHECK(arcturus_engine_cb_status(cb) == ARCTURUS_ENGINE_COMPLETED);
+        arcturus_engine_cb_free(cb);
+        arcturus_engine_queue_set_deferred(q, 0);
+    }
     struct arcturus_engine_viewport vp = {0, 0, 32, 64, 0, 1};
     struct arcturus_engine_scissor sc = {0, 0, 32, 64};
     cb = arcturus_engine_cb_new(q);
@@ -934,6 +951,8 @@ TEST(c_api_pipeline_without_a_fragment_function) {
     CHECK(withFs != nullptr && p != nullptr);
     if (p == nullptr || withFs == nullptr) {
         std::printf("       %s\n", arcturus_engine_error());
+        arcturus_engine_program_free(withFs);
+        arcturus_engine_program_free(p);
         arcturus_engine_close(d);
         return;
     }

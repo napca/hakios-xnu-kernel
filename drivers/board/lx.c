@@ -35,6 +35,7 @@
 #include "kernel.h"
 #include "cache.h"
 #include "board.h"
+#include "peripheral.h"
 
 #define say hakios_wifi_say
 
@@ -62,6 +63,18 @@ lx_os_free(void *memory, unsigned long size)
  * path available; no device or page table is touched here. */
 static vm_offset_t lx_early_pool;
 static unsigned long lx_early_pool_bytes;
+/* Successful and uncertain DMA publication both retain their backing memory.
+ * No release is safe until device drainage + exact unmap are connected. Keep
+ * this separate from lx_lock: allocation/map callbacks may sleep or use it. */
+#define LX_DMA_OWNERS 8
+static LCK_MTX_DECLARE(lx_dma_lock, &lx_lock_group);
+static bool lx_dma_failed;
+static struct {
+	vm_offset_t cached, uncached;
+	unsigned long bytes, allocation_bytes;
+	uint64_t physical, address;
+	bool early, uncertain;
+} lx_dma_owner[LX_DMA_OWNERS];
 
 static void
 lx_reserve_radio_pool(void)
@@ -89,9 +102,23 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 {
 	vm_offset_t cached = 0, uncached;
 	uint64_t physical;
+	unsigned long long device_address = 0;
+	unsigned owner;
 	bool early = false;
 
-	size = round_page(size);
+	/* Reject invalid requests before consuming the early pool or allocating.
+	 * Page rounding must not wrap a large request into a small DMA buffer. */
+	unsigned long rounded = round_page(size);
+	if (address == NULL || size == 0 || rounded < size) {
+		return NULL;
+	}
+	size = rounded;
+	lck_mtx_lock(&lx_dma_lock);
+	for (owner = 0; owner < LX_DMA_OWNERS && lx_dma_owner[owner].cached != 0; owner++) {}
+	if (owner == LX_DMA_OWNERS || lx_dma_failed) {
+		lck_mtx_unlock(&lx_dma_lock);
+		return NULL;
+	}
     if (size <= lx_early_pool_bytes && lx_early_pool != 0) {
         /* (a pool as large as the board asked for, or larger: what the driver asks for fits in it) */
         cached = lx_early_pool;
@@ -101,47 +128,102 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
     } else if (kmem_alloc_contig(kernel_map, &cached, size, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
 		say("lx: no %lu bytes of memory in one piece\n", size);
+		lck_mtx_unlock(&lx_dma_lock);
 		return NULL;
 	}
 	physical = kvtophys(cached);
 	bzero((void *)cached, size);
 	hakios_cache_flush(cached, cached + size);
 	uncached = ml_io_map_unmappable(physical, size, VM_WIMG_WCOMB);
-	if (uncached == 0 || !hakios_wifi_radio_map(physical, size, address)) {
-		/* (given back as it was had: the memory in one piece, the early pool for the next try, the second view) */
+	if (uncached == 0) {
+		/* No device map was attempted, so this allocation can be returned. */
 		say("lx: the radio cannot be shown %lu bytes of ours: given back\n", size);
-		if (uncached != 0) {
-			ml_io_unmap(uncached, size);
-		}
 		if (early) {
 			lx_early_pool = cached;
 		} else {
 			kmem_free(kernel_map, cached, size);
 		}
+		lck_mtx_unlock(&lx_dma_lock);
 		return NULL;
 	}
+	lx_dma_owner[owner].cached = cached;
+	lx_dma_owner[owner].uncached = uncached;
+	lx_dma_owner[owner].bytes = size;
+	lx_dma_owner[owner].allocation_bytes = early ? lx_early_pool_bytes : size;
+	lx_dma_owner[owner].physical = physical;
+	lx_dma_owner[owner].early = early;
+	/* A boolean refusal does not prove that no descriptors or stream writes
+	 * happened. Publish ownership before the callback, and quarantine on any
+	 * refusal instead of unmapping/freeing potentially device-visible memory. */
+	lx_dma_owner[owner].uncertain = true;
+	if (!hakios_wifi_radio_map(physical, size, &device_address)) {
+		lx_dma_owner[owner].address = device_address;
+		lx_dma_failed = true;
+		say("lx: DMA mapping refused; %lu bytes retained pending confirmed detach\n", size);
+		lck_mtx_unlock(&lx_dma_lock);
+		return NULL;
+	}
+	if (device_address == 0 || size > ~0ull - device_address) {
+		lx_dma_owner[owner].address = device_address;
+		lx_dma_failed = true;
+		say("lx: invalid DMA address; backing memory retained, further allocation refused\n");
+		lck_mtx_unlock(&lx_dma_lock);
+		return NULL;
+	}
+	lx_dma_owner[owner].address = device_address;
+	lx_dma_owner[owner].uncertain = false;
+	*address = device_address;
+	lck_mtx_unlock(&lx_dma_lock);
 	return (void *)uncached;
 }
 
 /*
- * The driver maps what the radio's firmware says its registers are (qmi.c: the device-info
- * reply), and reads and writes there as the radio's: only inside the window the radio's
- * registers can be in (board/wifi.c) is that let through.
+ * The driver maps whole VM pages. Check their entire span against the same SNOC
+ * descriptor that supplies ath10k's membase, or the WCN6750 window for ath11k's
+ * device-info reply. Identifying a window does not authorize hardware access.
  */
+static unsigned
+lx_register_route(uint64_t physical, unsigned long size, struct hakios_memory_range *span)
+{
+	const struct hakios_board *board = hakios_board();
+	unsigned backend = lx_backend_id();
+	uint64_t page = trunc_page(physical), end = physical + size, rounded = round_page(end);
+	if (board == NULL || board->wifi.radio_model != 0 || size == 0 || end < physical || rounded < end)
+		return LX_BACKEND_NONE;
+	uint64_t bytes = rounded - page;
+	if (backend == LX_BACKEND_ATH10K) {
+		if ((board->features & HAKIOS_HAS_WIFI_WCN6750) || page < board->wifi_snoc.mmio_base ||
+		    !hakios_wifi_snoc_mmio_contains(board, page - board->wifi_snoc.mmio_base, bytes))
+			return LX_BACKEND_NONE;
+	} else if (backend == LX_BACKEND_ATH11K) {
+		uint64_t window, window_size;
+		if (board->wifi_snoc.present || board->wifi_snoc.model != HAKIOS_SNOC_NONE ||
+		    !hakios_wifi_radio_window(&window, &window_size) || page < window ||
+		    page - window > window_size || bytes > window_size - (page - window))
+			return LX_BACKEND_NONE;
+	} else {
+		return LX_BACKEND_NONE;
+	}
+	*span = (struct hakios_memory_range){ page, bytes };
+	return backend;
+}
+
 void *
 lx_os_map_registers(unsigned long long physical, unsigned long size)
 {
-	unsigned long long page = trunc_page(physical);
-	uint64_t window = 0, window_size = 0;
-	vm_offset_t mapped;
-
-	if (!hakios_wifi_radio_window(&window, &window_size) || size == 0 || physical < window || physical - window > window_size ||
-	    size > window_size - (physical - window)) {
+	struct hakios_memory_range span;
+	unsigned route = lx_register_route(physical, size, &span);
+	if (route == LX_BACKEND_NONE) {
 		say("lx: %#lx bytes at %#llx are not where the radio's registers can be: not mapped\n", size, physical);
 		return NULL;
 	}
-	mapped = ml_io_map_unmappable(page, round_page(physical + size) - page, VM_WIMG_IO);
-	return mapped == 0 ? NULL : (void *)(mapped + (physical - page));
+	/* No WCN3990 MMIO ownership or shutdown contract yet. */
+	if (route != LX_BACKEND_ATH11K) {
+		say("lx: WCN3990 register window identified; SNOC MMIO disabled\n");
+		return NULL;
+	}
+	vm_offset_t mapped = ml_io_map_unmappable(span.base, span.size, VM_WIMG_IO);
+	return mapped == 0 ? NULL : (void *)(mapped + (physical - span.base));
 }
 
 /* ---- saying things ----------------------------------------------------------------------------------- */
@@ -267,6 +349,27 @@ lx_os_radio_model(void)
 	const struct hakios_board *board = hakios_board();
 
 	return board != NULL ? board->wifi.radio_model : 0;     /* the board's wifi { } radio_model */
+}
+
+int
+lx_os_snoc_description(struct lx_snoc_description *out)
+{
+	const struct hakios_board *board = hakios_board();
+	if (out == NULL) return EINVAL;
+	if (lx_backend_id() != LX_BACKEND_ATH10K || !hakios_wifi_snoc_described(board)) return ENXIO;
+	const struct hakios_wifi_snoc *radio = &board->wifi_snoc;
+	struct lx_snoc_description result = {0};
+	result.mmio_base = radio->mmio_base;
+	result.mmio_size = radio->mmio_size;
+	switch (radio->host_cap_policy) {
+	case HAKIOS_HOST_CAP_STANDARD: result.host_cap_policy = LX_SNOC_HOST_CAP_STANDARD; break;
+	case HAKIOS_HOST_CAP_SKIP: result.host_cap_policy = LX_SNOC_HOST_CAP_SKIP; break;
+	case HAKIOS_HOST_CAP_8BIT: result.host_cap_policy = LX_SNOC_HOST_CAP_8BIT; break;
+	default: return ENXIO;
+	}
+	memcpy(result.calibration_variant, radio->calibration_variant, strlen(radio->calibration_variant) + 1);
+	*out = result;
+	return 0;
 }
 
 int
@@ -446,20 +549,46 @@ static struct {
 	void (*function)(void *);
 	void *argument;
 	bool attached;
+	bool enabled, draining;
+	uint32_t generation;
 } lx_vector[LX_VECTORS];
 static uint32_t lx_irq_first;                   /* the GIC's number of vector 0; 0: no interrupts */
 static uint32_t lx_irq_pending;                 /* the vectors that have fired and are not dealt with yet */
 static uint32_t lx_irq_running;                 /* the vectors whose function the thread is in */
 static thread_t lx_irq_thread;
+static bool lx_irq_detaching;
 static LCK_MTX_DECLARE(lx_irq_lock, &lx_lock_group);
 
 /* In interrupt context: the vector masked, and the thread told. */
 static void
 lx_irq_arrived(__unused void *context, uint32_t intid)
 {
+	if (lx_irq_first == 0 || intid < lx_irq_first || intid - lx_irq_first >= LX_VECTORS) {
+		return;
+	}
 	gic_v3_spi_mask(intid);
 	os_atomic_or(&lx_irq_pending, 1u << (intid - lx_irq_first), relaxed);
 	thread_wakeup((event_t)&lx_irq_pending);
+}
+
+static void
+lx_irq_dispatch(unsigned v, uint32_t generation)
+{
+	lck_mtx_lock(&lx_irq_lock);
+	if (!lx_vector[v].attached || !lx_vector[v].enabled || lx_vector[v].draining || lx_irq_detaching ||
+	    lx_vector[v].generation != generation) {
+		lck_mtx_unlock(&lx_irq_lock);
+		return;
+	}
+	lx_irq_running |= 1u << v;
+	void (*function)(void *) = lx_vector[v].function;
+	void *argument = lx_vector[v].argument;
+	lck_mtx_unlock(&lx_irq_lock);
+	function(argument);
+	lck_mtx_lock(&lx_irq_lock);
+	lx_irq_running &= ~(1u << v);
+	lck_mtx_unlock(&lx_irq_lock);
+	thread_wakeup((event_t)&lx_irq_running);
 }
 
 static void
@@ -467,31 +596,25 @@ lx_irq_runs(__unused void *parameter, __unused wait_result_t result)
 {
 	for (;;) {
 		uint32_t pending;
+		uint32_t generation[LX_VECTORS];
 
 		for (;;) {
+			lck_mtx_lock(&lx_irq_lock);
 			assert_wait((event_t)&lx_irq_pending, THREAD_UNINT);
 			if ((pending = os_atomic_xchg(&lx_irq_pending, 0, acquire)) != 0) {
+				for (unsigned v = 0; v < LX_VECTORS; v++) generation[v] = lx_vector[v].generation;
 				clear_wait(current_thread(), THREAD_AWAKENED);
+				lck_mtx_unlock(&lx_irq_lock);
 				break;
 			}
+			lck_mtx_unlock(&lx_irq_lock);
 			thread_block(THREAD_CONTINUE_NULL);
 		}
 		for (unsigned v = 0; v < LX_VECTORS; v++) {
 			if (!(pending & 1u << v)) {
 				continue;
 			}
-			lck_mtx_lock(&lx_irq_lock);
-			if (!lx_vector[v].attached) {
-				lck_mtx_unlock(&lx_irq_lock);
-				continue;
-			}
-			lx_irq_running |= 1u << v;
-			lck_mtx_unlock(&lx_irq_lock);
-			lx_vector[v].function(lx_vector[v].argument);
-			lck_mtx_lock(&lx_irq_lock);
-			lx_irq_running &= ~(1u << v);
-			lck_mtx_unlock(&lx_irq_lock);
-			thread_wakeup((event_t)&lx_irq_running);
+			lx_irq_dispatch(v, generation[v]);
 		}
 	}
 }
@@ -516,27 +639,35 @@ lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 	if (vector >= LX_VECTORS || lx_irq_first == 0 || function == NULL) {
 		return EINVAL;
 	}
+	lck_mtx_lock(&lx_irq_lock);
+	if (lx_vector[vector].attached || lx_irq_detaching) {
+		lck_mtx_unlock(&lx_irq_lock);
+		return EBUSY;
+	}
 	if (lx_irq_thread == THREAD_NULL) {
 		hakios_wifi_tell("lx: wifi_irq: THE GIC'S DISTRIBUTOR IS WRITTEN for the radio's interrupts: each vector's SPI (%u + v) edge-"
 		    "triggered, group 1, routed to this processor, then enabled\n", lx_irq_first);
 		if (kernel_thread_start(lx_irq_runs, NULL, &lx_irq_thread) != KERN_SUCCESS) {
 			lx_irq_thread = THREAD_NULL;
+			lck_mtx_unlock(&lx_irq_lock);
 			return ENOMEM;
 		}
 		thread_set_thread_name(lx_irq_thread, "wifi-irq");
 	}
-	lck_mtx_lock(&lx_irq_lock);
 	lx_vector[vector].function = function;
 	lx_vector[vector].argument = argument;
-	lx_vector[vector].attached = true;
-	lck_mtx_unlock(&lx_irq_lock);
+	lx_vector[vector].enabled = false;
+	lx_vector[vector].draining = false;
+	/* Publish only after registration succeeds, under the same lock as
+	 * enable/detach. A refused duplicate must not replace a live callback. */
 	if ((kr = gic_v3_spi_attach(lx_irq_first + vector, true, lx_irq_arrived, NULL)) != KERN_SUCCESS) {
-		lck_mtx_lock(&lx_irq_lock);
-		lx_vector[vector].attached = false;
 		lck_mtx_unlock(&lx_irq_lock);
 		return kr == KERN_NAME_EXISTS ? EBUSY : EINVAL;
 	}
 	gic_v3_spi_mask(lx_irq_first + vector);
+	lx_vector[vector].generation++;
+	lx_vector[vector].attached = true;
+	lck_mtx_unlock(&lx_irq_lock);
 	return 0;
 }
 
@@ -548,7 +679,8 @@ lx_os_irq_enable(unsigned vector)
 	}
 	/* (looked at under the lock: a vector being let go of is not unmasked again by a function that finishes meanwhile) */
 	lck_mtx_lock(&lx_irq_lock);
-	if (lx_vector[vector].attached) {
+	if (lx_vector[vector].attached && !lx_vector[vector].draining && !lx_irq_detaching) {
+		lx_vector[vector].enabled = true;
 		gic_v3_spi_unmask(lx_irq_first + vector);
 	}
 	lck_mtx_unlock(&lx_irq_lock);
@@ -557,18 +689,51 @@ lx_os_irq_enable(unsigned vector)
 void
 lx_os_irq_disable(unsigned vector)
 {
-	if (vector >= LX_VECTORS || !lx_vector[vector].attached) {
+	if (vector >= LX_VECTORS) {
 		return;
 	}
-	gic_v3_spi_mask(lx_irq_first + vector);
-	if (current_thread() == lx_irq_thread) {
-		return;                         /* (from the vector's own function, or another's: nothing to wait for) */
-	}
 	lck_mtx_lock(&lx_irq_lock);
-	while (lx_irq_running & 1u << vector) {
+	if (!lx_vector[vector].attached) {
+		lck_mtx_unlock(&lx_irq_lock);
+		return;
+	}
+	uint32_t generation = lx_vector[vector].generation;
+	/* Serial drain owners: a second disable must not clear the first one's
+	 * rearm exclusion while its callback is still running. A callback cannot
+	 * wait for its own external drainer. */
+	while (lx_vector[vector].draining) {
+		if (current_thread() == lx_irq_thread) {
+			lck_mtx_unlock(&lx_irq_lock);
+			return;
+		}
+		lck_mtx_sleep(&lx_irq_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_irq_running, THREAD_UNINT);
+		if (lx_vector[vector].generation != generation) {
+			/* Detach invalidates snapshots before the active callback has
+			 * returned. Do not mistake that invalidation for drainage. */
+			while (lx_irq_running & 1u << vector) {
+				lck_mtx_sleep(&lx_irq_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_irq_running, THREAD_UNINT);
+			}
+			lck_mtx_unlock(&lx_irq_lock);
+			return;
+		}
+	}
+	if (!lx_vector[vector].attached) {
+		lck_mtx_unlock(&lx_irq_lock);
+		return;
+	}
+	generation = ++lx_vector[vector].generation; /* cancel worker-local pre-disable events */
+	lx_vector[vector].enabled = false;
+	lx_vector[vector].draining = true;
+	gic_v3_spi_mask(lx_irq_first + vector);
+	/* Also reject the worker's already-local pending snapshot via enabled.
+	 * The atomic clear cancels arrivals not yet consumed by that worker. */
+	os_atomic_and(&lx_irq_pending, ~(1u << vector), relaxed);
+	while ((lx_irq_running & 1u << vector) && current_thread() != lx_irq_thread) {
 		lck_mtx_sleep(&lx_irq_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_irq_running, THREAD_UNINT);
 	}
+	if (lx_vector[vector].generation == generation) lx_vector[vector].draining = false;
 	lck_mtx_unlock(&lx_irq_lock);
+	thread_wakeup((event_t)&lx_irq_running);
 }
 
 void
@@ -581,9 +746,21 @@ lx_os_irq_detach_all(void)
 	 * finishing in between unmasks a line that has no handler left (lx_os_irq_enable())
 	 */
 	lck_mtx_lock(&lx_irq_lock);
+	/* Hold the exclusion until physical GIC detach and pending cancellation,
+	 * not merely until callback drainage: registration must not race cleanup. */
+	while (lx_irq_detaching) {
+		if (current_thread() == lx_irq_thread) {
+			lck_mtx_unlock(&lx_irq_lock);
+			return;
+		}
+		lck_mtx_sleep(&lx_irq_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_irq_running, THREAD_UNINT);
+	}
+	lx_irq_detaching = true;
 	for (unsigned v = 0; v < LX_VECTORS; v++) {
 		was[v] = lx_vector[v].attached;
 		lx_vector[v].attached = false;
+		lx_vector[v].enabled = false;
+		lx_vector[v].generation++; /* cancel already-local worker snapshots */
 	}
 	while (lx_irq_running != 0 && current_thread() != lx_irq_thread) {
 		lck_mtx_sleep(&lx_irq_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_irq_running, THREAD_UNINT);
@@ -596,6 +773,10 @@ lx_os_irq_detach_all(void)
 		}
 	}
 	os_atomic_store(&lx_irq_pending, 0, relaxed);
+	lck_mtx_lock(&lx_irq_lock);
+	lx_irq_detaching = false;
+	lck_mtx_unlock(&lx_irq_lock);
+	thread_wakeup((event_t)&lx_irq_running);
 }
 
 unsigned long long
@@ -621,6 +802,12 @@ lx_os_station_lost(int error)
 /* ---- the driver ---------------------------------------------------------------------------------------- */
 
 /* The object has its own; this is the one of a kernel built without it. */
+__attribute__((weak)) unsigned
+lx_backend_id(void)
+{
+	return LX_BACKEND_NONE;
+}
+
 __attribute__((weak)) int
 lx_start(void)
 {
@@ -646,9 +833,29 @@ lx_transmit(__unused const unsigned char *frame, __unused unsigned long length)
 	return ENXIO;
 }
 
+static bool
+lx_backend_matches_board(void)
+{
+	const struct hakios_board *board = hakios_board();
+	unsigned wanted = LX_BACKEND_NONE;
+	unsigned linked = lx_backend_id();
+	if (board != NULL) {
+		if (board->wifi_snoc.present == 1 && board->wifi_snoc.model == HAKIOS_SNOC_WCN3990)
+			wanted = LX_BACKEND_ATH10K;
+		else if ((board->features & HAKIOS_HAS_WIFI_WCN6750) != 0 || board->wifi.radio_model == 1)
+			wanted = LX_BACKEND_ATH11K;
+	}
+	if (wanted == LX_BACKEND_NONE || linked != wanted) {
+		say("lx: backend mismatch: linked %u, board requires %u; no prepare/start\n", linked, wanted);
+		return false;
+	}
+	return true;
+}
+
 int
 hakios_lx_start(void)
 {
+	if (!lx_backend_matches_board()) return ENXIO;
 	return lx_start();
 }
 
@@ -661,5 +868,6 @@ hakios_lx_stop(void)
 int
 hakios_lx_prepare(void)
 {
+	if (!lx_backend_matches_board()) return ENXIO;
 	return lx_prepare();
 }

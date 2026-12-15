@@ -66,6 +66,16 @@ if [ ! -d "$SRC" ] || [ "$(cat "$SRC/.hakios-patches" 2>/dev/null)" != "$PATCHES
 	ln -s "$HERE/mesa/air" "$SRC/src/compiler/air"
 	echo "$PATCHES" > "$SRC/.hakios-patches"
 fi
+# A private/reflinked dependency tree can retain another checkout's symlink.
+# Patch identity alone does not identify the AIR sources used by this engine.
+if [ -L "$SRC/src/compiler/air" ]; then
+	ln -sfn "$HERE/mesa/air" "$SRC/src/compiler/air"
+elif [ -e "$SRC/src/compiler/air" ]; then
+	echo "mk-mesa-host.sh: $SRC/src/compiler/air is not the managed symlink; refusing to replace it" >&2
+	exit 1
+else
+	ln -s "$HERE/mesa/air" "$SRC/src/compiler/air"
+fi
 if [ ! -x venv/bin/python3 ]; then
 	python3 -m venv venv
 	venv/bin/pip -q install mako pyyaml packaging

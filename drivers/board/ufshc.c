@@ -164,7 +164,9 @@ static bool hc_lost;                            /* this kernel's list was not se
                                                  * and UEFI's driver is not to be asked for anything (ufshc_list_in) */
 static uint32_t hc_slot_buffer = SLOT_BUFFER_DEFAULT;
 static uint32_t hc_lun_mask = 1;                /* the logical units reads may go to: LUN 0 */
+static uint8_t hc_write_lun = 0xff;
 static bool hc_usable;
+static bool hc_standalone;                      /* true when running without UEFI BlockIO (e.g. OpenDuet): kernel owns the list area */
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
@@ -317,7 +319,8 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 }
 
 /*
- * Writes: one window of one logical unit, and nothing else. With ufs_write=1 the window is the data volume's stretch
+ * Data writes: one window of one logical unit. The separate oops grant is
+ * restricted to the fixed native log records below. With ufs_write=1 the data window is the volume's stretch
  * of darwin (board/ufs.c, ufshc_set_write_window), set once for the run and never moved; before it is set, and
  * outside it, every write is refused as it always was. Two commands only: WRITE(10) of whole blocks, all of them
  * inside the window, with no protection field, group or control bits (DPO and FUA may be set), its data direction
@@ -327,8 +330,15 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
  * above all. This is a second list, not a change of the first: hc_refusal is the read list as it was, and what
  * UEFI's slot 0 must hold is still judged by it alone.
  */
-static uint8_t hc_write_lun = 0xff;
 static uint64_t hc_write_first, hc_write_end;   /* the window: LBAs [first, end) of hc_write_lun; end 0: none */
+static uint8_t *hc_panic_data;
+static uint64_t hc_panic_pa;
+static uint32_t hc_panic_busy;
+#define HC_PANIC_BYTES (64 * 1024u)
+#define HC_OOPS_STRIDE ((1024u * 1024u) / BLOCK)
+#define HC_OOPS_NATIVE_BLOCKS (6u * HC_OOPS_STRIDE)
+static uint8_t hc_oops_lun;
+static uint64_t hc_oops_first, hc_oops_end;     /* dedicated oops window: LBAs [first, end) of hc_oops_lun; end 0: none */
 static uint64_t hc_writes, hc_write_bytes, hc_write_errors, hc_flushes, hc_write_wait_us;
 
 static const char *
@@ -387,16 +397,42 @@ hc_write_refusal(const uint8_t *upiu, uint32_t dw0, uint8_t wlun, uint64_t first
 	}
 }
 
+/* An oops grant is not a second general data window. Four 256 KiB
+ * snapshots, two 64 KiB panic records; the loader's terminal log starts
+ * at +6 MiB and is never a native target. Normal writes may be split
+ * across controller slots. Panic writes are single FUA commands on slot 0. */
+static bool
+hc_oops_permitted(const uint8_t *upiu, uint32_t dw0, uint64_t end)
+{
+	if (upiu[16] != 0x2a || hc_write_refusal(upiu, dw0, hc_oops_lun, hc_oops_first, end)) return false;
+	uint64_t lba = (uint64_t)upiu[18] << 24 | (uint64_t)upiu[19] << 16 | (uint64_t)upiu[20] << 8 | upiu[21];
+	uint32_t blocks = (uint32_t)upiu[23] << 8 | upiu[24];
+	uint64_t record = (lba - hc_oops_first) / HC_OOPS_STRIDE;
+	uint32_t offset = (lba - hc_oops_first) % HC_OOPS_STRIDE;
+	if (record < 4) {
+		return upiu[3] != SLOT_PROOF && offset + blocks <= (256u * 1024u) / BLOCK;
+	}
+	return record < 6 && upiu[3] == SLOT_PROOF && upiu[17] == 0x08 &&
+	    offset == 0 && blocks <= HC_PANIC_BYTES / BLOCK;
+}
+
 static bool
 ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 {
 	const char *why = hc_refusal(upiu, dw0, hc_lun_mask, false), *wwhy;
+	uint64_t end;
 
 	if (why == NULL) {
 		return true;
 	}
-	wwhy = hc_write_refusal(upiu, dw0, hc_write_lun, hc_write_first, hc_write_end);
+	/* end publishes the immutable LUN/first pair; do not read either before it is set. */
+	end = os_atomic_load(&hc_write_end, acquire);
+	wwhy = end == 0 ? "no window to write into" : hc_write_refusal(upiu, dw0, hc_write_lun, hc_write_first, end);
 	if (wwhy == NULL) {
+		return true;
+	}
+	uint64_t oops_end = os_atomic_load(&hc_oops_end, acquire);
+	if (oops_end != 0 && hc_oops_permitted(upiu, dw0, oops_end)) {
 		return true;
 	}
 	hc_refused++;
@@ -474,6 +510,23 @@ hc_make_tur(struct hc_cmd *c, uint8_t lun, uint8_t tag)
 	c->upiu[3] = tag;
 	c->upiu[16] = 0x00;                     /* TEST UNIT READY */
 	c->dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
+}
+
+static void
+hc_make_capacity(struct hc_cmd *c, uint8_t lun, uint8_t tag, bool sixteen)
+{
+	bzero(c, sizeof(*c));
+	c->upiu[0] = UPIU_COMMAND;
+	c->upiu[1] = UPIU_FLAG_READ;
+	c->upiu[2] = lun;
+	c->upiu[3] = tag;
+	c->upiu[15] = sixteen ? 32 : 8;
+	c->upiu[16] = sixteen ? 0x9e : 0x25;
+	if (sixteen) {
+		c->upiu[17] = 0x10;               /* READ CAPACITY(16), not another service action */
+		c->upiu[29] = 32;                 /* allocation length, CDB bytes 10..13 */
+	}
+	c->dw0 = UTRD_CT_UFS | UTRD_DD_IN;
 }
 
 /*
@@ -596,7 +649,8 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 {
 	uint32_t n = 0, back[8];
 
-	if (!ufshc_permitted(c->upiu, c->dw0)) {
+	/* The proof slot has different write authority than normal slots. */
+	if (c->upiu[3] != s->number || !ufshc_permitted(c->upiu, c->dw0)) {
 		return EPERM;
 	}
 	hc_put(s->ucd, c->upiu, sizeof(c->upiu));
@@ -631,6 +685,10 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 		hc_refused++;
 		return EPERM;
 	}
+	if (hc_standalone) {
+		FlushPoC_DcacheRegion((vm_offset_t)s->ucd, hc_loader.ucd_size);
+		FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32);
+	}
 	return 0;
 }
 
@@ -644,7 +702,8 @@ hc_ring(struct hc_slot *s)
 
 	lck_mtx_lock(&hc_lock);
 	istate = ml_set_interrupts_enabled(FALSE);
-	ok = hc_in && (hc_proven || s->number == SLOT_PROOF) && !hc_closed && !hc_dead && *hc_loader.take_back == 0 &&
+	ok = hc_in && (hc_proven || s->number == SLOT_PROOF) && !hc_closed && !hc_dead &&
+	    (hc_standalone || *hc_loader.take_back == 0) &&
 	    hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
 	    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
 	if (ok) {
@@ -653,6 +712,13 @@ hc_ring(struct hc_slot *s)
 	ml_set_interrupts_enabled(istate);
 	lck_mtx_unlock(&hc_lock);
 	return ok ? 0 : ENXIO;
+}
+
+static bool
+hc_list_is_ours(void)
+{
+	return hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
+	       (hc_read(UFSHC_UTRLRSR) & 1) != 0;
 }
 
 /*
@@ -748,6 +814,21 @@ hc_poller(__unused void *arg, __unused wait_result_t wr)
  * one at a time, and the one asking waits for each: asleep, the poller's wake-up and its own came to milliseconds a
  * request under iOS's load (a 4 KB read 7 ms, against the tenth of that the flash takes) -- they look longer.
  */
+/* Only the fixed response we allocated and invalidated is understood here. In particular,
+ * never mistake an EHS or an answer for another LUN/slot for this command's data or sense. */
+static bool
+hc_response_valid(struct hc_slot *s)
+{
+	volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
+	volatile const uint8_t *u = (volatile const uint8_t *)s->ucd;
+	uint32_t segment = (uint32_t)r[10] << 8 | r[11];
+	uint32_t sense = (uint32_t)r[32] << 8 | r[33];
+
+	return (s->utrd[2] & 0xff) == OCS_SUCCESS && r[0] == UPIU_RESPONSE &&
+	       r[2] == u[2] && r[3] == s->number && r[6] == 0 && r[8] == 0 && segment <= 64 - 32 &&
+	       (segment == 0 ? sense == 0 : segment >= 2 && sense <= 18 && sense <= segment - 2);
+}
+
 static int
 hc_complete_spin(struct hc_slot *s, const char *what, bool tur, uint32_t spin_us)
 {
@@ -788,12 +869,16 @@ hc_complete_spin(struct hc_slot *s, const char *what, bool tur, uint32_t spin_us
 		lck_mtx_unlock(&hc_lock);
 	}
 	hakios_barrier();
+	if (hc_standalone) {
+		FlushPoC_DcacheRegion((vm_offset_t)s->utrd, 32);
+		FlushPoC_DcacheRegion((vm_offset_t)s->ucd + UCD_RESPONSE, 64);
+	}
 	os_atomic_add(&hc_polls, polls, relaxed);
 	if (!tur) {
 		os_atomic_add(&hc_wait_us, hc_us_since(started), relaxed);
 	}
 	ocs = s->utrd[2] & 0xff;
-	if (ocs != OCS_SUCCESS || (r[0] & 0x3f) != UPIU_RESPONSE || r[3] != s->number || r[6] != 0 ||
+	if (!hc_response_valid(s) ||
 	    (r[7] != 0 && !(tur && r[7] == 0x02))) {
 		/* sense data follows the 32 bytes of the header: its length (2), then the fixed format */
 		hc_say("ufs: native: slot %u (%s): OCS %x, response %02x tag %02x, response %02x status %02x, "
@@ -869,6 +954,92 @@ hc_give(struct hc_slot *s)
 	}
 	wakeup(&hc_free);
 	lck_mtx_unlock(&hc_lock);
+}
+
+/*
+ * Geometry before interpreting a LUN's GPT. These commands are already on the read whitelist;
+ * use an ordinary data slot and the same completion/residual checks as reads. A unit attention
+ * may be left on a newly visited LUN: retry that one condition once, never a timeout or an absent
+ * unit. READ CAPACITY(10)'s saturated last LBA asks for (16), not a guessed capacity.
+ */
+int
+ufshc_capacity(uint8_t lun, uint64_t *blocks, uint32_t *block_size)
+{
+	uint64_t last = 0;
+	uint32_t bs = 0;
+	bool sixteen = false;
+
+	if (blocks == NULL || block_size == NULL) {
+		return EINVAL;
+	}
+	if (!ufshc_available() || !hc_in) {
+		return ENXIO;
+	}
+	if (lun >= 8 || (hc_lun_mask & (1u << lun)) == 0) {
+		return EPERM;
+	}
+	for (;;) {
+		int e = EIO;
+
+		for (unsigned attempt = 0; attempt < 2; attempt++) {
+			struct hc_slot *s = hc_take(true);
+			struct hc_cmd c;
+			bool attention = false;
+			uint32_t bytes = sixteen ? 32 : 8;
+
+			if (s == NULL) {
+				return ENXIO;
+			}
+			hc_make_capacity(&c, lun, (uint8_t)s->number, sixteen);
+			FlushPoC_DcacheRegion((vm_offset_t)s->data, bytes);
+			e = hc_place(s, &c, bytes);
+			if (e == 0) {
+				e = hc_ring(s);
+				if (e == 0) {
+					volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
+					uint32_t sense;
+					bool response_ok;
+
+					e = hc_complete(s, sixteen ? "READ CAPACITY(16)" : "READ CAPACITY(10)", false);
+					sense = (uint32_t)r[32] << 8 | r[33];
+					response_ok = hc_response_valid(s);
+					attention = e == EIO && response_ok && r[7] == 0x02 && sense >= 3 &&
+					    (r[34] & 0x7e) == 0x70 && (r[36] & 0x0f) == 0x06;
+				}
+			}
+			if (e == 0) {
+				const uint8_t *p = s->data;
+				uint32_t at = sixteen ? 8 : 4;
+
+				FlushPoC_DcacheRegion((vm_offset_t)p, bytes);
+				last = 0;
+				for (uint32_t i = 0; i < at; i++) {
+					last = last << 8 | p[i];
+				}
+				bs = (uint32_t)p[at] << 24 | (uint32_t)p[at + 1] << 16 |
+				    (uint32_t)p[at + 2] << 8 | p[at + 3];
+			}
+			if (e != ETIMEDOUT) {
+				hc_give(s);
+			}
+			if (!attention) {
+				break;
+			}
+		}
+		if (e != 0) {
+			return e;
+		}
+		if (!sixteen && last == UINT32_MAX) {
+			sixteen = true;
+			continue;
+		}
+		if (last == UINT64_MAX || bs == 0) {
+			return EINVAL;
+		}
+		*blocks = last + 1;
+		*block_size = bs;
+		return 0;
+	}
 }
 
 /*
@@ -977,6 +1148,48 @@ ufshc_read_spin(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len, uint32
 	return error;
 }
 
+static bool hc_write_selftest(void);
+
+bool
+ufshc_allow_oops_write(uint8_t lun, uint64_t start_lba, uint64_t blocks)
+{
+	uint64_t end;
+
+	if (blocks < 64 || lun >= 8 || blocks > 0x100000000ULL || start_lba > 0x100000000ULL - blocks) {
+		return false;
+	}
+	if (blocks > HC_OOPS_NATIVE_BLOCKS) blocks = HC_OOPS_NATIVE_BLOCKS;
+	end = start_lba + blocks;
+	lck_mtx_lock(&hc_lock);
+	if (os_atomic_load(&hc_oops_end, relaxed) != 0) {
+		bool same = hc_oops_lun == lun && hc_oops_first == start_lba && os_atomic_load(&hc_oops_end, relaxed) == end;
+		lck_mtx_unlock(&hc_lock);
+		return same;
+	}
+	if (!hc_write_selftest()) {
+		lck_mtx_unlock(&hc_lock);
+		hc_say("ufs: native: no oops window: the write list is wrong\n");
+		return false;
+	}
+	hc_oops_lun = lun;
+	hc_oops_first = start_lba;
+	/* Slot 0 is the proof slot, never on the normal I/O free list. Its panic bounce
+	 * buffer must exist before a panic; the panic path must not allocate or sleep. */
+	if (blocks >= HC_OOPS_NATIVE_BLOCKS && hc_panic_data == NULL) {
+		vm_offset_t data = 0;
+		if (kmem_alloc_contig(kernel_map, &data, round_page(HC_PANIC_BYTES), PAGE_MASK, 0, 0,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+			hc_panic_data = (uint8_t *)data;
+			hc_panic_pa = kvtophys(data);
+		}
+	}
+	os_atomic_store(&hc_oops_end, end, release);
+	lck_mtx_unlock(&hc_lock);
+	hc_say("ufs: native: oops writes may go to LUN %u, blocks %llu..%llu (%llu MB)\n", lun, start_lba, end - 1,
+	    blocks * BLOCK >> 20);
+	return true;
+}
+
 /*
  * The write list tried, before a window is taken, on commands made up and never sent, against a window made up
  * too (LUN 0, blocks 1000..1999): what must pass and what must not. Pure bytes.
@@ -1080,20 +1293,26 @@ hc_write_selftest(void)
 int
 ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end)
 {
+	int error;
+
 	if (lun >= 8 || end <= first || end > 0x100000000ULL) {
 		return EINVAL;
 	}
-	if (hc_write_end != 0) {
-		return hc_write_lun == lun && hc_write_first == first && hc_write_end == end ? 0 : EPERM;
+	/* Serialize the check as well as publication: two first callers must not replace each other's window. */
+	lck_mtx_lock(&hc_lock);
+	if (os_atomic_load(&hc_write_end, relaxed) != 0) {
+		error = hc_write_lun == lun && hc_write_first == first && os_atomic_load(&hc_write_end, relaxed) == end ? 0 : EPERM;
+		lck_mtx_unlock(&hc_lock);
+		return error;
 	}
 	if (!hc_write_selftest()) {
+		lck_mtx_unlock(&hc_lock);
 		hc_say("ufs: native: no window for writes: the write list is wrong\n");
 		return EPERM;
 	}
-	lck_mtx_lock(&hc_lock);
 	hc_write_lun = lun;
 	hc_write_first = first;
-	hc_write_end = end;
+	os_atomic_store(&hc_write_end, end, release);
 	lck_mtx_unlock(&hc_lock);
 	hc_say("ufs: native: writes may go to LUN %u, blocks %llu..%llu (%llu MB), and nowhere else\n", lun, first, end - 1,
 	    (end - first) * BLOCK >> 20);
@@ -1103,7 +1322,8 @@ ufshc_set_write_window(uint8_t lun, uint64_t first, uint64_t end)
 bool
 ufshc_can_write(void)
 {
-	return hc_usable && hc_in && !hc_dead && !hc_closed && hc_write_end != 0;
+	return hc_usable && hc_in && !hc_dead && !hc_closed &&
+	    (os_atomic_load(&hc_write_end, acquire) != 0 || os_atomic_load(&hc_oops_end, acquire) != 0);
 }
 
 /*
@@ -1191,6 +1411,79 @@ ufshc_write(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_t len)
 		os_atomic_inc(&hc_write_errors, relaxed);
 	}
 	os_atomic_add(&hc_write_wait_us, hc_us_since(started), relaxed);
+	return error;
+}
+
+/*
+ * Best-effort panic record, independent of the scheduler and hc_lock. Slot 0 is
+ * reserved for proof (never normal I/O), and may only be reused once proven.
+ * Do not stop/reset the controller or touch outstanding normal commands. A
+ * timeout leaves the slot and buffer owned forever: DMA may still be in flight.
+ */
+int
+ufshc_panic_oops(const uint8_t *src, uint32_t len, bool final)
+{
+	struct hc_slot s = hc_slots[SLOT_PROOF];
+	struct hc_cmd c;
+	uint64_t end = os_atomic_load(&hc_oops_end, acquire);
+	if (!end) return ENXIO;
+	uint64_t first = hc_oops_first + ((final ? 5u : 4u) * 1024 * 1024) / BLOCK;
+	uint32_t bytes, blocks;
+	int error;
+
+	if (src == NULL || len == 0 || hc_panic_data == NULL || !hc_usable || !hc_in ||
+	    !hc_proven || hc_dead || hc_closed || !hc_list_is_ours() ||
+	    (hc_loader.take_back != NULL && *hc_loader.take_back != 0) ||
+	    hc_oops_lun >= 8 || end <= hc_oops_first || first < hc_oops_first ||
+	    first >= end || end - first < HC_PANIC_BYTES / BLOCK ||
+	    first > 0xffffffffULL - HC_PANIC_BYTES / BLOCK ||
+	    (hc_read(UFSHC_UTRLDBR) & 1u) != 0) {
+		return ENXIO;
+	}
+	if (!os_atomic_cmpxchg(&hc_panic_busy, 0, 1, acquire)) {
+		return EBUSY;
+	}
+	if (len > HC_PANIC_BYTES - 16) {
+		src += len - (HC_PANIC_BYTES - 16);
+		len = HC_PANIC_BYTES - 16;
+	}
+	bytes = (len + 16 + BLOCK - 1) & ~(BLOCK - 1);
+	blocks = bytes / BLOCK;
+	bzero(hc_panic_data, bytes);
+	memcpy(hc_panic_data, "HPNC0001", 8);
+	for (unsigned i = 0; i < 8; i++) {
+		hc_panic_data[8 + i] = (uint8_t)((uint64_t)len >> (8 * i));
+	}
+	memcpy(hc_panic_data + 16, src, len);
+	s.data = hc_panic_data;
+	s.data_pa = hc_panic_pa;
+	FlushPoC_DcacheRegion((vm_offset_t)s.data, bytes);
+	hc_make_write(&c, hc_oops_lun, SLOT_PROOF, (uint32_t)first, blocks);
+	c.upiu[17] |= 0x08; /* WRITE(10) FUA: completion includes stable storage. */
+	error = hc_place(&s, &c, bytes); /* includes the ordinary write-window guard */
+	if (error == 0) {
+		if (!hc_list_is_ours() || (hc_loader.take_back != NULL && *hc_loader.take_back != 0)) {
+			error = ENXIO;
+		} else {
+			hc_write(UFSHC_UTRLDBR, 1u);
+			hakios_barrier();
+			uint64_t started = mach_absolute_time();
+			while ((hc_read(UFSHC_UTRLDBR) & 1u) != 0) {
+				if (hc_us_since(started) >= 250000) {
+					return ETIMEDOUT;
+				}
+				__builtin_arm_yield();
+			}
+			hakios_barrier();
+			if (hc_standalone) {
+				FlushPoC_DcacheRegion((vm_offset_t)s.utrd, 32);
+				FlushPoC_DcacheRegion((vm_offset_t)s.ucd + UCD_RESPONSE, 64);
+			}
+			error = hc_response_valid(&s) &&
+			    ((volatile uint8_t *)s.ucd)[UCD_RESPONSE + 7] == 0 ? 0 : EIO;
+		}
+	}
+	os_atomic_store(&hc_panic_busy, 0, release);
 	return error;
 }
 
@@ -1325,8 +1618,10 @@ hc_put_back(struct hc_put_back_result *r)
 	r->cnr = hc_read(UFSHC_UTRLCNR);
 	r->ok = r->lo == hc_loader.uefi_lo && r->hi == hc_loader.uefi_hi && (r->rsr & 1);
 	if (r->ok) {
-		*hc_loader.list_in = 0;
-		(*hc_loader.switched_out)++;
+		if (!hc_standalone) {
+			*hc_loader.list_in = 0;
+			(*hc_loader.switched_out)++;
+		}
 		hc_switch_out_count++;
 	}
 }
@@ -1369,11 +1664,11 @@ ufshc_switch_in(bool prove)
 		return 0;
 	}
 	istate = ml_set_interrupts_enabled(FALSE);
-	if (*hc_loader.take_back != 0) {
+	if (!hc_standalone && *hc_loader.take_back != 0) {
 		no = "the loader has taken the controller back";
 	} else if (hc_retired & (1u << SLOT_PROOF)) {
 		no = "the proof's slot was cleared once, and its command may yet come back";
-	} else {
+	} else if (!hc_standalone) {
 		no = hc_uefi_slot0(uefi_upiu, &uefi_dw0);
 	}
 	lo = hc_read(UFSHC_UTRLBA);
@@ -1417,9 +1712,11 @@ ufshc_switch_in(bool prove)
 			} else {
 				hc_in = true;
 				hc_proven = !prove;     /* (no read is rung before the proof has come back) */
-				*hc_loader.cnr_at_switch = hc_cnr_in;
-				*hc_loader.list_in = 1;
-				(*hc_loader.switched_in)++;
+				if (!hc_standalone) {
+					*hc_loader.cnr_at_switch = hc_cnr_in;
+					*hc_loader.list_in = 1;
+					(*hc_loader.switched_in)++;
+				}
 				hc_switch_in_count++;
 			}
 		}
@@ -1536,7 +1833,7 @@ ufshc_report(const char *when)
 {
 	if (hc_usable) {
 		hc_report(when, false);
-		if (hc_write_end != 0) {
+		if (os_atomic_load(&hc_write_end, acquire) != 0) {
 			hc_say("ufs: native: %s: %llu writes, %llu MB, %llu flushes, %llu failed, %llu ms in them\n", when, hc_writes,
 			    hc_write_bytes >> 20, hc_flushes, hc_write_errors, hc_write_wait_us / 1000);
 		}
@@ -1566,7 +1863,9 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	uint8_t uefi_upiu[32] = { 0 };
 	uint64_t uefi_pa;
 	const char *no = NULL;
-	vm_offset_t area;
+	vm_offset_t area = 0;
+	vm_size_t standalone_bytes = 0;
+	int32_t firmware_probe = 0;
 
 	if (!hc_whitelist_selftest()) {
 		return false;
@@ -1586,19 +1885,34 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	}
 	PE_parse_boot_argn("ufs_native_leave", &hc_leave, sizeof(hc_leave));
 	PE_parse_boot_argn("ufs_native_hang", &hc_hang_after, sizeof(hc_hang_after));
-	hc_at = loader->hc_pa;
-	if (loader->hc_pa == 0 || (loader->hc_pa & 0xfff) || loader->area_pa == 0 || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
-	    loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
-	    (loader->ucd_size & 0x7f) || loader->ucd_offset < SLOTS * 32 ||
-	    loader->area_size < loader->ucd_offset + SLOTS * loader->ucd_size) {
-		hc_say("ufs: native: not used: the loader offers no area for a list (or not one as expected: controller %llx, "
-		    "area %llx of %u, command descriptors at %u of %u)\n", loader->hc_pa, loader->area_pa, loader->area_size,
-		    loader->ucd_offset, loader->ucd_size);
-		return false;
+	if (PE_parse_boot_argn("firmware_probe", &firmware_probe, sizeof(firmware_probe)) && firmware_probe != 0) {
+		/* Stale stress-test arguments cannot fault-inject or leave the controller list installed. */
+		hc_leave = 0;
+		hc_hang_after = 0;
+		slots = 1;
+		hc_slot_buffer = SLOT_BUFFER_DEFAULT;
 	}
-	if (pmap_valid_address(loader->area_pa) || pmap_valid_address(loader->area_pa + loader->area_size - 1)) {
-		hc_say("ufs: native: not used: the loader's area %llx is memory this kernel manages\n", loader->area_pa);
-		return false;
+	hc_at = loader->hc_pa;
+	hc_standalone = (loader->area_pa == 0);
+	if (hc_standalone) {
+		if (loader->hc_pa == 0 || (loader->hc_pa & 0xfff)) {
+			hc_say("ufs: native: not used: no controller address\n");
+			return false;
+		}
+	} else {
+		if (loader->hc_pa == 0 || (loader->hc_pa & 0xfff) || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
+		    loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
+		    (loader->ucd_size & 0x7f) || loader->ucd_offset < SLOTS * 32 ||
+		    loader->area_size < loader->ucd_offset + SLOTS * loader->ucd_size) {
+			hc_say("ufs: native: not used: the loader offers no area for a list (or not one as expected: controller %llx, "
+			    "area %llx of %u, command descriptors at %u of %u)\n", loader->hc_pa, loader->area_pa, loader->area_size,
+			    loader->ucd_offset, loader->ucd_size);
+			return false;
+		}
+		if (pmap_valid_address(loader->area_pa) || pmap_valid_address(loader->area_pa + loader->area_size - 1)) {
+			hc_say("ufs: native: not used: the loader's area %llx is memory this kernel manages\n", loader->area_pa);
+			return false;
+		}
 	}
 	hc = ml_io_map(UFSHC_PHYS, UFSHC_SIZE);
 	cap = hc_read(UFSHC_CAP);
@@ -1626,6 +1940,10 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	    "completion %08x; task management list %08x:%08x, doorbell %08x, run %08x\n", baseu, base, loader->uefi_hi,
 	    loader->uefi_lo, db, rsr, cnr, tm_baseu, tm_base, tm_db, tm_rsr);
 	uefi_pa = (uint64_t)baseu << 32 | base;
+	if (hc_standalone) {
+		hc_loader.uefi_lo = base;
+		hc_loader.uefi_hi = baseu;
+	}
 
 	if ((hce & 1) == 0) {
 		no = "the controller is not enabled";
@@ -1641,14 +1959,14 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		no = "no 64-bit addressing";
 	} else if (is & IS_FATAL) {
 		no = "an error status";
-	} else if (base != loader->uefi_lo || baseu != loader->uefi_hi) {
+	} else if (!hc_standalone && (base != loader->uefi_lo || baseu != loader->uefi_hi)) {
 		no = "the transfer list is not the one the loader noted as UEFI's";
 	} else if (db != 0) {
 		no = "a request in flight";
-	} else if (pmap_valid_address(uefi_pa)) {
+	} else if (!hc_standalone && pmap_valid_address(uefi_pa)) {
 		no = "UEFI's transfer list is in memory this kernel manages";
 	}
-	if (no == NULL) {
+	if (no == NULL && !hc_standalone) {
 		/* UEFI's list and command descriptor (the page they are in), not cached here, only read */
 		hc_uefi_map_pa = uefi_pa & ~(uint64_t)PAGE_MASK;
 		hc_uefi_map_size = PAGE_SIZE;
@@ -1671,27 +1989,47 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		return false;
 	}
 
-	/* this kernel's list and command descriptors, in the loader's area; every slot TEST UNIT READY to begin with */
-	area = ml_io_map_unmappable((vm_offset_t)(loader->area_pa & ~(uint64_t)PAGE_MASK),
-	    (vm_size_t)round_page((loader->area_pa & PAGE_MASK) + loader->area_size), VM_WIMG_WCOMB) +
-	    (vm_offset_t)(loader->area_pa & PAGE_MASK);
-	hc_list_lo = (uint32_t)loader->area_pa;
-	hc_list_hi = (uint32_t)(loader->area_pa >> 32);
+	/* this kernel's list and command descriptors, in the loader's area (or kernel-allocated in standalone mode); every slot TEST UNIT READY to begin with */
+	if (hc_standalone) {
+		uint32_t ucd_sz = (UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) + 127) & ~127u;
+		uint32_t ucd_off = SLOTS * 32;
+		uint32_t area_sz = ucd_off + SLOTS * ucd_sz;
+
+		/* A look-only/rejected probe owns no list allocation. Nothing below has yet
+		 * installed our list, so a later failure may release these allocations safely. */
+		standalone_bytes = round_page(area_sz);
+		if (kmem_alloc_contig(kernel_map, &area, standalone_bytes, PAGE_MASK, 0, 0,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			hc_say("ufs: native: not used: no memory for list area\n");
+			return false;
+		}
+		hc_loader.area_pa = kvtophys(area);
+		hc_loader.area_size = area_sz;
+		hc_loader.ucd_offset = ucd_off;
+		hc_loader.ucd_size = ucd_sz;
+		hc_loader.slots = SLOTS;
+	} else {
+		area = ml_io_map_unmappable((vm_offset_t)(hc_loader.area_pa & ~(uint64_t)PAGE_MASK),
+		    (vm_size_t)round_page((hc_loader.area_pa & PAGE_MASK) + hc_loader.area_size), VM_WIMG_WCOMB) +
+		    (vm_offset_t)(hc_loader.area_pa & PAGE_MASK);
+	}
+	hc_list_lo = (uint32_t)hc_loader.area_pa;
+	hc_list_hi = (uint32_t)(hc_loader.area_pa >> 32);
 	for (uint32_t i = 0; i < SLOTS; i++) {
 		struct hc_slot *s = &hc_slots[i];
 		struct hc_cmd c;
 
 		s->number = i;
 		s->utrd = (volatile uint32_t *)(area + 32 * i);
-		s->ucd = (volatile uint32_t *)(area + loader->ucd_offset + i * loader->ucd_size);
-		s->ucd_pa = loader->area_pa + loader->ucd_offset + i * loader->ucd_size;
+		s->ucd = (volatile uint32_t *)(area + hc_loader.ucd_offset + i * hc_loader.ucd_size);
+		s->ucd_pa = hc_loader.area_pa + hc_loader.ucd_offset + i * hc_loader.ucd_size;
 		if (i >= 1 && i <= slots) {
 			vm_offset_t data = 0;
 
 			if (kmem_alloc_contig(kernel_map, &data, round_page(hc_slot_buffer), PAGE_MASK, 0, 0,
 			    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 				hc_say("ufs: native: not used: no memory for the slots' buffers\n");
-				return false;
+				goto fail;
 			}
 			s->data = (uint8_t *)data;
 			s->data_pa = kvtophys(data);
@@ -1700,7 +2038,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		hc_make_tur(&c, 0, (uint8_t)i);
 		if (hc_place(s, &c, 0) != 0) {
 			hc_say("ufs: native: not used: slot %u would not take its TEST UNIT READY\n", i);
-			return false;
+			goto fail;
 		}
 	}
 	/* boot-arg ufs_native_spin=US: how long a waiter looks at its slot before it sleeps, at most 5000 (default 40) */
@@ -1713,7 +2051,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 
 		if (kernel_thread_start(hc_poller, NULL, &th) != KERN_SUCCESS) {
 			hc_say("ufs: native: not used: no poller thread\n");
-			return false;
+			goto fail;
 		}
 		thread_deallocate(th);
 	}
@@ -1721,9 +2059,22 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	hc_free = (uint32_t)(((1ULL << (slots + 1)) - 1) & ~1ULL);       /* slots 1..n */
 	hc_usable = true;
 	hc_say("ufs: native: usable: a list of %u slots at %llx (the loader's), reads in %u of them, %u KB each (the logical units reads may go to are set by board/ufs.c)%s\n",
-	    SLOTS, loader->area_pa, slots, hc_slot_buffer >> 10, hc_leave ? "; ufs_native_leave=1: the list is left in "
+	    SLOTS, hc_loader.area_pa, slots, hc_slot_buffer >> 10, hc_leave ? "; ufs_native_leave=1: the list is left in "
 	    "at the end, for the loader to take back" : "");
 	return true;
+fail:
+	for (uint32_t i = 0; i < SLOTS; i++) {
+		if (hc_slots[i].data != NULL) {
+			kmem_free(kernel_map, (vm_offset_t)hc_slots[i].data, round_page(hc_slot_buffer));
+		}
+	}
+	bzero(hc_slots, sizeof(hc_slots));
+	if (standalone_bytes != 0) {
+		kmem_free(kernel_map, area, standalone_bytes);
+		hc_loader.area_pa = 0;
+		hc_loader.area_size = 0;
+	}
+	return false;
 }
 
 /*

@@ -131,7 +131,7 @@ struct ThreadCompiler {
     ThreadCompiler() {
         fd_dev_id id{};
         id.gpu_id = 0;
-        id.chip_id = a6xx::kChipId;
+        id.chip_id = a6xx::gActiveChipId;
         // A framebuffer fetch (nir_texop_txf_ms_fb) through the FS's own texture table, at the slot after its last
         // texture, as turnip has it (tu_device.cc: -1): the zero default would make it a bindless read of descriptor
         // set 0, which this driver never binds
@@ -1333,6 +1333,16 @@ struct OutputClasses {
 
 // whether a stage writes memory a draw replayed tile by tile would write again: a store or an atomic on a device buffer
 // or on global memory, as the front end emits them (images are refused at the link)
+bool derefMayWriteDeviceMemory(const nir_deref_instr* deref) {
+    // Mesa 25.0's C++ nir_deref_mode_may_be asserts against ~nir_var_all:
+    // its enum operator constructs an out-of-range enum even for valid modes.
+    // Keep the intersection semantics (including multi-mode derefs) in unsigned
+    // integers, without manufacturing an invalid enum or disabling UBSan.
+    const unsigned modes = unsigned(deref->modes);
+    assert(modes != 0 && (modes & ~unsigned(nir_var_all)) == 0);
+    return (modes & (unsigned(nir_var_mem_ssbo) | unsigned(nir_var_mem_global))) != 0;
+}
+
 bool writesMemoryOf(nir_shader* nir) {
     nir_foreach_function_impl(impl, nir) {
         nir_foreach_block(block, impl) {
@@ -1343,13 +1353,13 @@ bool writesMemoryOf(nir_shader* nir) {
                 case nir_intrinsic_global_atomic: case nir_intrinsic_global_atomic_swap: case nir_intrinsic_store_deref: {
                     if (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_deref) {
                         nir_deref_instr* d = nir_src_as_deref(nir_instr_as_intrinsic(instr)->src[0]);
-                        if (!nir_deref_mode_may_be(d, nir_var_mem_ssbo | nir_var_mem_global)) break;
+                        if (!derefMayWriteDeviceMemory(d)) break;
                     }
                     return true;
                 }
                 case nir_intrinsic_deref_atomic: case nir_intrinsic_deref_atomic_swap: {
                     nir_deref_instr* d = nir_src_as_deref(nir_instr_as_intrinsic(instr)->src[0]);
-                    if (nir_deref_mode_may_be(d, nir_var_mem_ssbo | nir_var_mem_global)) return true;
+                    if (derefMayWriteDeviceMemory(d)) return true;
                     break;
                 }
                 default: break;
@@ -1530,7 +1540,7 @@ std::unique_ptr<CompiledKernel> compileAirOnce(const void* bitcode, size_t size,
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples);
+                                                const KnownBuffer* known, uint32_t fbSamples, Translation* retry);
 }  // namespace
 
 // A stage compiled as turnip compiles it, unless that spills: ir3's preamble pass hoists what is uniform into a
@@ -1914,9 +1924,12 @@ StageMemCache& stageMemCache() {
     return *c;
 }
 
-bool statStageFile(const std::string& path, off_t* size, time_t* mtimeSec, long* mtimeNsec) {
+bool statStageFile(const std::string& path, off_t* size, time_t* mtimeSec, long* mtimeNsec, bool trusted = false) {
     struct stat st;
     if (path.empty() || stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    // A warm in-memory hit must obey the same ownership/mode policy as the
+    // disk reader: chmod/chown need not change size or mtime.
+    if (!trusted && ((st.st_uid != geteuid() && st.st_uid != 0) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)) return false;
     *size = st.st_size;
     *mtimeSec = st.st_mtime;
 #if defined(__APPLE__)
@@ -1931,12 +1944,12 @@ std::string stageMemKey(const std::string& dir, const std::string& name) {
     return dir + name;
 }
 
-std::unique_ptr<CompiledStage> lookupStageMem(const std::string& fullPath) {
+std::unique_ptr<CompiledStage> lookupStageMem(const std::string& fullPath, bool trusted = false) {
     if (fullPath.empty()) return nullptr;
     off_t sz = 0;
     time_t sec = 0;
     long nsec = 0;
-    if (!statStageFile(fullPath, &sz, &sec, &nsec)) return nullptr;
+    if (!statStageFile(fullPath, &sz, &sec, &nsec, trusted)) return nullptr;
     std::lock_guard<std::mutex> lk(stageMemCache().mu);
     auto it = stageMemCache().mem.find(fullPath);
     if (it == stageMemCache().mem.end()) return nullptr;
@@ -1983,7 +1996,7 @@ std::unique_ptr<CompiledStage> compileStageCachedInto(const void* bitcode, size_
             p = colon != nullptr ? colon + 1 : nullptr;
             if (dir.empty()) continue;
             const std::string full = stageMemKey(dir, name);
-            if (std::unique_ptr<CompiledStage> s = lookupStageMem(full)) {
+            if (std::unique_ptr<CompiledStage> s = lookupStageMem(full, true)) {
                 if (hitPath != nullptr) *hitPath = full;
                 return s;
             }
@@ -2046,7 +2059,13 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
         }
     } guard{name, enteredInFlight};
 
-    std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known, fbSamples);
+    // Keep a pristine translation only for this call's possible preamble retry.
+    // Both attempts still run every backend pass and the same selection rule.
+    // Unlike the specialization cache, this needs no hash, global admission or
+    // permanent metadata lifetime: all inputs and the owning thread are identical.
+    Translation retry;
+    Translation* retrySource = theCompiler()->has_preamble ? &retry : nullptr;
+    std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known, fbSamples, retrySource);
     const bool tryWithoutPreamble = with != nullptr && with->stage.k.pvtmemSize != 0 && theCompiler()->has_preamble;
     std::unique_ptr<CompiledStage> chosen;
     if (!tryWithoutPreamble) {
@@ -2054,7 +2073,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
     } else {
         theCompiler()->has_preamble = false;
         std::string whyNot;
-        std::unique_ptr<CompiledStage> without = compileStageOnce(bitcode, size, &whyNot, constants, iboBase, known, fbSamples);
+        std::unique_ptr<CompiledStage> without = compileStageOnce(bitcode, size, &whyNot, constants, iboBase, known, fbSamples, retrySource);
         theCompiler()->has_preamble = true;
         chosen = without != nullptr && preferWithoutPreamble(with->stage.k, without->stage.k) ? std::move(without) : std::move(with);
     }
@@ -2322,10 +2341,27 @@ std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std
 
 namespace {
 std::unique_ptr<CompiledStage> compileStageOnce(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
-                                                const KnownBuffer* known, uint32_t fbSamples) {
+                                                const KnownBuffer* known, uint32_t fbSamples, Translation* retry) {
     Translation t;
     t.fbSamples = fbSamples;
-    if (!translate(bitcode, size, t, why, constants, known)) return nullptr;
+    if (retry != nullptr && retry->nir != nullptr) {
+        phase(nullptr);
+        t.mem = ralloc_context(nullptr);
+        t.nir = nir_shader_clone(t.mem, retry->nir);
+        t.info = retry->info;
+        phase("preamble retry translation copy");
+    } else {
+        if (!translate(bitcode, size, t, why, constants, known)) return nullptr;
+        if (retry != nullptr) {
+            // Clone BEFORE null-texture, IBO, framebuffer or backend lowering.
+            // air_shader_info points into t.mem (or the existing kept translation);
+            // transfer that context to the call-local owner, not just the pointers.
+            retry->mem = t.mem;
+            retry->info = t.info;
+            retry->nir = nir_shader_clone(retry->mem, t.nir);
+            t.mem = nullptr;
+        }
+    }
     // the stage is the module's named metadata (air.vertex / air.fragment / air.kernel: air_to_nir.c module_stage)
     const std::string name = t.info.entry_point ? t.info.entry_point : "the function";
     switch (t.nir->info.stage) {

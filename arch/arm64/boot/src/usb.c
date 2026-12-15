@@ -15,6 +15,28 @@
 #define USB_CHUNK    (1024 * 1024)
 
 static usb_device_protocol *USB;
+
+/* Positive versioned firmware promise, never inferred from a missing protocol
+ * or vendor string. Active USB stacks need a separate stop/restart lifecycle. */
+static void
+usb_offer_to_kernel(const struct kernel_live *live)
+{
+	static const efi_guid idle_guid = EFI_HAKIOS_USB_IDLE_GUID;
+	const struct efi_hakios_usb_idle *idle = NULL;
+	if (live == NULL || live->magic2 != KERNEL_LIVE_MAGIC2 || live->magic3 != KERNEL_LIVE_MAGIC3 ||
+	    live->magic4 != KERNEL_LIVE_MAGIC4 || live->magic5 != KERNEL_LIVE_MAGIC5) {
+		return;
+	}
+	struct hakios_usb_owner *owner = (struct hakios_usb_owner *)&live->usb_owner;
+	__builtin_memset(owner, 0, sizeof(*owner));
+	if (USB == NULL && !EFI_ERROR(BS->locate_protocol(&idle_guid, NULL, (void **)&idle)) && idle != NULL &&
+	    idle->version == 1 && idle->size == sizeof(*idle) && idle->flags == 1) {
+		*owner = (struct hakios_usb_owner){ HAKIOS_USB_OWNER_VERSION, sizeof(*owner),
+		    HAKIOS_USB_NO_CLIENT, HAKIOS_USB_PRIMARY_PA, HAKIOS_USB_AVAILABLE, 0 };
+		print("usb: no-client software ownership offered; hardware state unverified\n");
+	}
+	clean_dcache((uint64_t)(uintptr_t)owner, (uint64_t)(uintptr_t)owner + sizeof(*owner));
+}
 static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download that follows */
 static int download_ramdisk_append; /* ... "oem ramdisk append": after what is there (an image over 4 GB, in pieces) */
 static uint8_t *usb_rx_buf, *usb_tx_buf;

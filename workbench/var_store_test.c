@@ -28,6 +28,7 @@
 #define setxattr t_setxattr
 #define listxattr t_listxattr
 #define getxattr t_getxattr
+#define getdirentries t_getdirentries
 #include "../init/var_store.c"
 #undef main
 #undef errno
@@ -45,6 +46,7 @@
 #undef setxattr
 #undef listxattr
 #undef getxattr
+#undef getdirentries
 
 int var_store_errno;
 char *getenv(const char *name);
@@ -62,6 +64,34 @@ int     chmod(const char *path, unsigned mode);
 int     symlink(const char *target, const char *path);
 int     link(const char *from, const char *to);
 int     utimensat(int dirfd, const char *path, const struct timespec times[2], int flags);
+ssize_t getdents64(int fd, void *buf, size_t n);
+
+/* Linux directory entries are not Darwin dirents; translating them is needed
+ * to exercise the production tree walker instead of silently saving no files. */
+ssize_t
+t_getdirentries(int dir, void *outbuf, size_t n, off_t *position)
+{
+	char *buf = outbuf;
+	char raw[1024];
+	ssize_t got = getdents64(dir, raw, sizeof(raw));
+	size_t used = 0;
+	(void)position;
+	if (got <= 0) return got;
+	for (size_t at = 0; at < (size_t)got;) {
+		uint16_t reclen;
+		memcpy(&reclen, raw + at + 16, 2);
+		const char *name = raw + at + 19;
+		size_t len = strlen(name), bytes = (21 + len + 1 + 7) & ~(size_t)7;
+		if (used + bytes > n) return -1;
+		struct dirent *d = (struct dirent *)(buf + used);
+		memset(d, 0, bytes);
+		d->d_reclen = (uint16_t)bytes;
+		d->d_namlen = (uint16_t)len;
+		strcpy(d->d_name, name);
+		used += bytes; at += reclen;
+	}
+	return (ssize_t)used;
+}
 
 #define HOST_O_CREAT    0x40            /* Linux's, not Darwin's: the file is opened by the host's C library */
 #define HOST_O_TRUNC    0x200
@@ -319,10 +349,17 @@ chflags(const char *p, int flags)
 
 /* the system calls var_store makes directly (a file's protection class, ramfs's document ID and generation count,
  * sync): the host has none of them, and a store without them is what a volume that keeps none gets */
+static uint64_t geometry_blocks;
+static uint32_t geometry_block_size = 4096;
+static int geometry_error;
 long
 mini_syscall(long number, long a, long b, long c, long d, long e, long f)
 {
 	(void)number; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
+	if (number == 54 && !geometry_error) {
+		if (b == 0x40086419) { *(uint64_t *)c = geometry_blocks; return 0; }
+		if (b == 0x40046418) { *(uint32_t *)c = geometry_block_size; return 0; }
+	}
 	return -1;
 }
 
@@ -491,6 +528,32 @@ main(void)
 
 	crc_init();
 	buffer = test_buffer;
+	geometry_blocks = (10ULL << 30) / 4096;
+	CHECK(!store_geometry(), "legacy 12-GiB layout is refused on POCO's 10-GiB partition");
+	settings_only = 1; slot_bytes = SETTINGS_SLOT_BYTES;
+	CHECK(STORE_AT == (7LL << 30) && STORE_AT + SLOTS * SLOT_BYTES <= (8LL << 30), "compact slots do not overlap the old full-var archive");
+	CHECK(store_geometry(), "compact layout fits without partition changes");
+	geometry_blocks = (STORE_AT + SLOTS * SLOT_BYTES) / 4096 - 1;
+	CHECK(!store_geometry(), "one block short is refused before any write");
+	geometry_blocks++; CHECK(store_geometry(), "exact fit accepted");
+	geometry_blocks = ~(uint64_t)0; CHECK(!store_geometry(), "geometry overflow refused");
+	geometry_blocks = (10ULL << 30) / 4096;
+	geometry_error = 1; CHECK(!store_geometry(), "missing geometry refused"); geometry_error = 0;
+	CHECK(!is_skipped("mobile") && !is_skipped("mobile/Library") &&
+	    !is_skipped("mobile/Library/Preferences/com.apple.springboard.plist") &&
+	    !is_skipped("preferences/SystemConfiguration"), "settings paths traversed and kept");
+	CHECK(is_skipped("Keychains") && is_skipped("mobile/Library/PreferencesOther") &&
+	    is_skipped("mobile/Library/Caches") && is_skipped("containers"), "non-settings excluded");
+	CHECK(!is_skipped("mobile/Library/SpringBoard") &&
+	    !is_skipped("mobile/Library/SpringBoard/IconState.plist") &&
+	    !is_skipped("mobile/Library/SpringBoard/DesiredIconState.plist"), "icon-layout files and ancestors kept");
+	CHECK(is_skipped("mobile/Library/SpringBoardOther") &&
+	    is_skipped("mobile/Library/SpringBoard/IconState.plist.backup") &&
+	    is_skipped("mobile/Library/SpringBoard/IconState.plist/child") &&
+	    is_skipped("mobile/Library/SpringBoard/DesiredIconState.plist/child") &&
+	    is_skipped("mobile/Library/SpringBoard/LockoutStateJournal.plist") &&
+	    is_skipped("mobile/Library/SpringBoard/TodayViewArchive.plist"), "other SpringBoard state excluded");
+	settings_only = 0; slot_bytes = FULL_SLOT_BYTES;
 	n = strlen(tmp != NULL && *tmp != 0 ? tmp : "/tmp");
 	memcpy(name, tmp != NULL && *tmp != 0 ? tmp : "/tmp", n);
 	memcpy(name + n, "/var_store_test.", sizeof("/var_store_test."));
@@ -507,6 +570,19 @@ main(void)
 	}
 	/* (as long as the partition, sparse: a slot is read a bufferful at a time, past its archive) */
 	CHECK(ftruncate(fd, STORE_AT + SLOTS * SLOT_BYTES) == 0, "the partition's file is as long as the slots");
+	settings_only = 1; slot_bytes = SETTINGS_SLOT_BYTES;
+	CHECK(settings_writable(), "empty compact headers accepted");
+	{
+		uint8_t block[BLOCK] = { 0 };
+		memcpy(block, "RDWVAR\0", 8);
+		CHECK(device_write(slot_at(0), block, BLOCK) && !settings_writable(), "legacy store is not migrated or overwritten");
+		memset(block, 0, BLOCK);
+		CHECK(device_write(slot_at(0), block, BLOCK), "test's legacy marker removed");
+		block[100] = 1;
+		CHECK(device_write(slot_at(1), block, BLOCK) && !settings_writable(), "unknown slot data is not overwritten");
+		memset(block, 0, BLOCK); CHECK(device_write(slot_at(1), block, BLOCK), "test marker removed");
+	}
+	settings_only = 0; slot_bytes = FULL_SLOT_BYTES;
 
 	/* erase: an archive that does not end on a block (10000 bytes), one of whole blocks, and what lies past each */
 	put_slot(0, 10000, 0xa5, 7);
@@ -858,6 +934,44 @@ main(void)
 		CHECK(device_write(slot_at(0) + BLOCK, junk, BLOCK), "slot 0's archive torn under its header");
 		CHECK(read_head(0, &h0) && h0.generation == 64 && !archive_whole(0, &h0),
 		    "generation 64 in the same slot, torn, is not taken for the whole one remembered");
+	}
+	/* Compact preferences and icon layout save/reopen/load, then torn-newest rollback.
+	 * These writes target this test's sparse file, never a phone. */
+	{
+		char p[1024], pref[1024], icons[1024], desired[1024], excluded[1024];
+		uint8_t block[BLOCK] = { 0 };
+		settings_only = 1; slot_bytes = SETTINGS_SLOT_BYTES; good_slot = -1;
+		CHECK(device_write(slot_at(0), block, BLOCK) && device_write(slot_at(1), block, BLOCK), "compact test headers cleared");
+		snprintf(p, sizeof(p), "%s/var/mobile", test_root); CHECK(mkdir(p, 0755) == 0, "mobile created");
+		snprintf(p, sizeof(p), "%s/var/mobile/Library", test_root); CHECK(mkdir(p, 0755) == 0, "Library created");
+		snprintf(p, sizeof(p), "%s/var/mobile/Library/Preferences", test_root); CHECK(mkdir(p, 0755) == 0, "Preferences created");
+		snprintf(pref, sizeof(pref), "%s/var/mobile/Library/Preferences/com.apple.springboard.plist", test_root);
+		host_put(pref, "brightness=0.42");
+		snprintf(p, sizeof(p), "%s/var/mobile/Library/SpringBoard", test_root); CHECK(mkdir(p, 0755) == 0, "SpringBoard created");
+		snprintf(icons, sizeof(icons), "%s/var/mobile/Library/SpringBoard/IconState.plist", test_root);
+		snprintf(desired, sizeof(desired), "%s/var/mobile/Library/SpringBoard/DesiredIconState.plist", test_root);
+		snprintf(excluded, sizeof(excluded), "%s/var/mobile/Library/SpringBoard/LockoutStateJournal.plist", test_root);
+		host_put(icons, "iconLists=layout-A"); host_put(desired, "desired=layout-A"); host_put(excluded, "not settings");
+		CHECK(settings_writable() && save(), "compact settings saved");
+		close(fd); fd = open(name, O_RDWR, 0); good_slot = -1;
+		CHECK(fd >= 0 && store_geometry(), "store reopened with POCO geometry");
+		CHECK(unlink(pref) == 0 && unlink(icons) == 0 && unlink(desired) == 0 && unlink(excluded) == 0 && rmdir(p) == 0,
+		    "preferences and SpringBoard tree removed before restore");
+		CHECK(load(), "preferences restored in a later process-equivalent session");
+		CHECK(strcmp(host_file(pref), "brightness=0.42") == 0, "preference value survives save/reopen/load");
+		CHECK(strcmp(host_file(icons), "iconLists=layout-A") == 0 && strcmp(host_file(desired), "desired=layout-A") == 0,
+		    "both icon-layout files survive save/reopen/load");
+		{ struct host_statx x; CHECK(host_statx_of(excluded, &x) != 0, "unrelated SpringBoard file not restored"); }
+		host_put(pref, "brightness=0.71"); host_put(icons, "iconLists=layout-B"); host_put(desired, "desired=layout-B");
+		CHECK(save(), "second generation saved");
+		CHECK(newest(&h) == 1 && h.generation == 2, "second compact slot committed");
+		memset(block, 0x5c, BLOCK); CHECK(device_write(slot_at(1) + BLOCK, block, BLOCK), "newest payload torn");
+		good_slot = -1;
+		CHECK(unlink(pref) == 0 && unlink(icons) == 0 && unlink(desired) == 0 && load(), "previous good compact slot restored after tear");
+		CHECK(strcmp(host_file(pref), "brightness=0.42") == 0, "good settings generation survives interrupted save");
+		CHECK(strcmp(host_file(icons), "iconLists=layout-A") == 0 && strcmp(host_file(desired), "desired=layout-A") == 0,
+		    "good icon-layout generation survives interrupted save");
+		settings_only = 0; slot_bytes = FULL_SLOT_BYTES;
 	}
 	{
 		char p[1024];

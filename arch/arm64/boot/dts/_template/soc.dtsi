@@ -73,6 +73,20 @@
 		camera-stream = <0x800 0x4e0>;  // for "camera-sm7325": the IFEs' (the iommus of msm_cam_smmu_ife)
 	};
 
+	// Passive WCN3990 SNOC wiring, not wifi.radio-model = 0 (WCN6750). No feature, MMIO mapping, IRQ attach,
+	// reservation or startup is implied. Pair with board.dts's wifi-snoc policy and remoteproc-memory.
+	wifi-snoc {
+		model = "wcn3990";           // only this passive SNOC model is described by this contract
+		mmio-base = <0x18800000>;    // Wi-Fi node's reg: page-aligned base and size, no 64-bit wrap
+		mmio-size = <0x800000>;
+		ce-intids = <446 447 448 449 450 451 452 453 454 455 456 457>; // CE0..CE11: GIC INTIDs (SPI number + 32), not MSI vectors
+		irq-trigger = "level-high"; // all twelve distinct wired SPIs; not ath11k's edge/MSI path
+		smmu-base = <0x15000000>;    // apps_smmu; a nonzero page-aligned base
+		smmu-stream = <0x40 0x1>;   // stream ID and ignored-bit mask: 15 bits each, no shared set bits
+		rf-clock = "rfclka2";        // RPMh RF_CLK2 resource, separate from all five regulator names
+		clock-name = "cxo_ref_clk_pin"; // Wi-Fi node's clock-names, not proof of a working clock vote
+	};
+
 	// The camera subsystem's blocks, for the feature "camera-sm7325". From the SoC's -camera.dtsi (the
 	// vendor's; tools/boards.py new does not read these yet).
 	camera {
@@ -139,6 +153,7 @@
 	ipc {
 		aoss = <0x0c300000>;            // the always-on processor's mailbox: qcom,qmp-mbox (Linux: qcom,aoss-qmp), its reg
 		ipcc = <0x00408000>;            // qcom,ipcc, its reg: what the processors ring each other through
+		apss = <0>;                    // instead of ipcc on SDM845: omit ipcc and use apss = <0x17990000>
 		smem = <0x80900000>;            // the memory they share: the memory-region of the qcom,smem node
 		smem-size = <0x200000>;         // ... and its size
 		smem-lock = <0x01f43000>;       // the lock on it: hwlocks = <&tcsr_mutex N> of the qcom,smem node, which is
@@ -200,6 +215,7 @@
 		gic-redist = <0x17A60000>;      // ... its second
 		gic-redist-size = <0x100000>;   // optional: the redistributors' region; 1 MB (eight cores) if left out
 		gic-redist-stride = <0x20000>;  // optional: the distance between redistributors; as the GIC says if left out
+		vtimer-intid = <27>;            // optional: arm,armv8-timer virtual timer GIC INTID (16..31); 27 (PPI 11) if left out
 		uart = <0x09000000>;            // optional: a PL011 for the kernel's serial console (the emulator has one)
 		cores = <8>;                    // the cpu@ nodes
 		core-shift = <8>;               // where the core's number is in its reg: 8 for 0x000, 0x100 ..., 0 for 0, 1 ...

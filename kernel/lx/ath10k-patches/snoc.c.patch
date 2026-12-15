@@ -1,0 +1,153 @@
+--- a/snoc.c
++++ b/snoc.c
+@@ -955,3 +955,122 @@
++/* The RRI address is shared. Even a target-only CE must not be writing
++ * through it when it changes. Inspect only host-owned ring directions. */
++static int ath10k_snoc_check_pipes(struct ath10k *ar, u32 *indices,
++				   bool published, bool initialized)
++{
++	const struct ath10k_hw_ce_regs *regs = ar->hw_ce_regs;
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++	u32 i, j, side, base, ctrl, read, write, count, pair;
++	dma_addr_t addr = published ? ce->paddr_rri : 0;
++
++	if (!lx_pool_dma_available())
++		return -ESHUTDOWN;
++	if (ath10k_snoc_read32(ar, regs->ce_rri_low) != lower_32_bits(addr) ||
++	    ath10k_snoc_read32(ar, regs->ce_rri_high) != upper_32_bits(addr))
++		return -EIO;
++	for (i = 0; i < CE_COUNT; i++) {
++		const struct ce_attr *attr = &host_ce_config_wlan[i];
++		struct ath10k_ce_pipe *pipe = &ce->ce_states[i];
++		bool poll = i == CE_POLL_PIPE;
++
++		base = ath10k_ce_base_address(ar, i);
++		ctrl = ath10k_snoc_read32(ar, base + regs->ctrl1_regs->addr);
++		if (ctrl == ~0U || !!(ctrl & regs->upd->mask) != (published && poll) ||
++		    pipe->ar != ar || pipe->id != i || pipe->ctrl_addr != base ||
++		    pipe->attr_flags != attr->flags ||
++		    !!(attr->flags & CE_ATTR_DIS_INTR) != poll)
++			return -EIO;
++
++		pair = 0;
++		for (side = 0; side < 2; side++) {
++			struct ath10k_ce_ring *ring = side ? pipe->dest_ring : pipe->src_ring;
++			u32 lo = side ? regs->dr_base_addr_lo : regs->sr_base_addr_lo;
++			u32 hi = side ? regs->dr_base_addr_hi : regs->sr_base_addr_hi;
++			u32 size = side ? regs->dr_size_addr : regs->sr_size_addr;
++
++			count = side ? attr->dest_nentries : attr->src_nentries;
++			if (!count && !ring)
++				continue;
++			if (!count || !ring || !ring->base_addr_owner_space ||
++			    ring->nentries != count || ring->nentries_mask != count - 1 ||
++			    ring->sw_index != ring->write_index)
++				return -EIO;
++			if (!published) {
++				for (j = 0; j < count; j++)
++					if (ring->per_transfer_context[j])
++						return -EBUSY;
++			}
++			addr = initialized ? ring->base_addr_ce_space : 0;
++			if (ath10k_snoc_read32(ar, base + lo) != lower_32_bits(addr) ||
++			    (ath10k_snoc_read32(ar, base + hi) & CE_DESC_ADDR_HI_MASK) != upper_32_bits(addr) ||
++			    ath10k_snoc_read32(ar, base + size) != (initialized ? count : 0))
++				return -EIO;
++			read = ath10k_snoc_read32(ar, base + (side ? regs->current_drri_addr :
++								    regs->current_srri_addr));
++			write = ath10k_snoc_read32(ar, base + (side ? regs->dst_wr_index_addr :
++								     regs->sr_wr_index_addr));
++			if (read >= count || read != write || (initialized && ring->sw_index != read))
++				return -EIO;
++			pair |= read << (side * CE_DDR_DRRI_SHIFT);
++		}
++		if (!published)
++			indices[i] = pair;
++		else if (pair != indices[i])
++			return -EIO;
++		if (published && poll) {
++			if ((READ_ONCE(ce->vaddr_rri[i]) & CE_DDR_RRI_MASK) != pair)
++				return -EIO;
++		} else if (READ_ONCE(ce->vaddr_rri[i]) != ~0U) {
++			return -EIO;
++		}
++	}
++	return 0;
++}
++
++static int ath10k_snoc_publish_rri(struct ath10k *ar, u32 expected)
++{
++	const struct ath10k_hw_ce_regs *regs = ar->hw_ce_regs;
++	struct ath10k_ce *ce = ath10k_ce_priv(ar);
++	u32 ctrl = ath10k_ce_base_address(ar, CE_POLL_PIPE) + regs->ctrl1_regs->addr;
++	u32 value, i;
++
++	/* Only CE4 uses DDR (source only). Never enable target-owned pipes.
++	 * Order the invalid markers before exposing the shared address. */
++	dma_wmb();
++	ath10k_snoc_write32(ar, regs->ce_rri_low, lower_32_bits(ce->paddr_rri));
++	ath10k_snoc_write32(ar, regs->ce_rri_high, upper_32_bits(ce->paddr_rri));
++	if (ath10k_snoc_read32(ar, regs->ce_rri_low) != lower_32_bits(ce->paddr_rri) ||
++	    ath10k_snoc_read32(ar, regs->ce_rri_high) != upper_32_bits(ce->paddr_rri))
++		return -EIO;
++	value = ath10k_snoc_read32(ar, ctrl);
++	if ((value & regs->upd->mask) || READ_ONCE(ce->vaddr_rri[CE_POLL_PIPE]) != ~0U)
++		return -EIO;
++	ath10k_snoc_write32(ar, ctrl, value | regs->upd->mask);
++	if (ath10k_snoc_read32(ar, ctrl) != (value | regs->upd->mask))
++		return -EIO;
++	/* No documented idle-time refresh guarantee. Refuse startup rather
++	 * than seed the result from MMIO or accept allocation-time zero. */
++	for (i = 0; i < 100; i++) {
++		value = READ_ONCE(ce->vaddr_rri[CE_POLL_PIPE]) & CE_DDR_RRI_MASK;
++		if (value != CE_DDR_RRI_MASK) {
++			dma_rmb();
++			return value == expected ? 0 : -EIO;
++		}
++		udelay(10);
++	}
++	return -ETIMEDOUT;
++}
++
+ static int ath10k_snoc_init_pipes(struct ath10k *ar)
+ {
++	u32 indices[CE_COUNT_MAX];
+ 	int i, ret;
++
++	ret = ath10k_snoc_check_pipes(ar, indices, false, false);
++	if (ret)
++		return ret;
++	ret = ath10k_snoc_publish_rri(ar, indices[CE_POLL_PIPE]);
++	if (ret)
++		return ret;
++	ret = ath10k_snoc_check_pipes(ar, indices, true, false);
++	if (ret)
++		return ret;
+@@ -968,1 +1087,1 @@ ath10k_snoc_init_pipes
+-	return 0;
++	return ath10k_snoc_check_pipes(ar, indices, true, true);
+@@ -1080,2 +1199,4 @@ static void ath10k_snoc_wlan_disable(struct ath10k *ar)
+ 		ath10k_qmi_wlan_disable(ar);
++	else
++		lx_ath10k_wlan_retire();
+ }
+@@ -1112,1 +1233,13 @@ static int ath10k_snoc_hif_power_up(struct ath10k *ar,
+-	ath10k_ce_alloc_rri(ar);
++	if (CE_COUNT != ARRAY_SIZE(host_ce_config_wlan) || CE_COUNT > CE_COUNT_MAX ||
++	    !ar->hw_params.rri_on_ddr || ath10k_ce_priv(ar)->vaddr_rri ||
++	    !lx_pool_dma_available()) {
++		ret = -EBUSY;
++		ath10k_snoc_wlan_disable(ar);
++		goto err_hw_power_off;
++	}
++	ath10k_ce_alloc_rri(ar);
++	if (!ath10k_ce_priv(ar)->vaddr_rri) {
++		ret = -ENOMEM;
++		ath10k_snoc_wlan_disable(ar);
++		goto err_hw_power_off;
++	}
+@@ -1125,2 +1258,2 @@
+-	ath10k_ce_free_rri(ar);
+-	ath10k_snoc_wlan_disable(ar);
++	ath10k_snoc_wlan_disable(ar);
++	ath10k_ce_free_rri(ar);

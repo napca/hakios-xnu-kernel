@@ -47,7 +47,13 @@ LD="-Wl,-e,_start -Wl,-pagezero_size,0x100000000"
 $CC -I"$RN/../lib/libmini" -c "$RN/../lib/libmini/mini.c" -o "$OBJ/mini.o"
 $CC -c "$RN/../lib/libmini/start.S" -o "$OBJ/start.o"
 for prog in init stage0 child var_store to_bench; do
-	$CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+	if [ -x "${DARWIN_LD:-}" ]; then
+		$CC -I"$RN/../lib/libmini" $LD -o "$OBJ/$prog" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+	else
+		$CC -I"$RN/../lib/libmini" $LD -Wl,-no_adhoc_codesign -Wl,-no_fixup_chains -o "$OBJ/$prog.lld" "$RN/../init/$prog.c" "$OBJ/mini.o" "$OBJ/start.o"
+		python3 "$RN/../kernel/host/llvm/place-kernel.py" --program "$OBJ/$prog.lld" "$OBJ/$prog"
+		rm -f "$OBJ/$prog.lld"
+	fi
 done
 # what the default job list asks the network (net_test waitaddr), as the libraries are: arm64e, pacstrip
 $DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -framework Network -o "$OBJ/net_test" "$US/src/net_test.m"
@@ -68,7 +74,7 @@ pac_strip "$OBJ/pm_test"
 $DYN -lobjc -o "$OBJ/cpu_test" "$RN/userland/cpu_test.c"
 pac_strip "$OBJ/cpu_test"
 # the flashlight as an application reaches it, through AVFlashlight (rc.jobs.torch; darwin/userland/torch_test.c)
-$DYN -framework CoreFoundation -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
+$DYN -framework CoreFoundation -framework IOKit -lobjc -o "$OBJ/torch_test" "$RN/userland/torch_test.c"
 pac_strip "$OBJ/torch_test"
 # the microphone as an application records from it, through AVAudioRecorder (components/audio/record_test.c: SECONDS; no
 # sound is played), with the entitlement TCC asks of a recorder
@@ -283,11 +289,9 @@ if [ -f "$OBJ/ArcturusEngine" ]; then
 	cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/ArcturusEngine.bundle/Info.plist"
 	ln -sfn ArcturusEngine.bundle "$T/lib/HakiosMetal.bundle"
 	echo "  Arcturus Engine: lib/ArcturusEngine.bundle (HakiosMetal.bundle -> ArcturusEngine.bundle)"
-elif [ -f "$OBJ/HakiosMetal" ]; then
-	mkdir -p "$T/lib/HakiosMetal.bundle"
-	cp "$OBJ/HakiosMetal" "$T/lib/HakiosMetal.bundle/HakiosMetal"
-	cp "$IOS_REPO/graphics/arcturus/runtime/ArcturusEngine.plist" "$T/lib/HakiosMetal.bundle/Info.plist"
-	echo "  the Metal plug-in: lib/HakiosMetal.bundle"
+else
+	echo "root26-darwin.sh: missing ArcturusEngine; run darwin/userland/arcturus.sh first (legacy HakiosMetal is not a compatible substitute)" >&2
+	exit 1
 fi
 
 # mkjobs.py looks for the cryptexes beside the root filesystem, as ios165/ has them

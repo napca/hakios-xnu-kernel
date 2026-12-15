@@ -1,6 +1,24 @@
 diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c
 --- a/bsd/dev/arm/km.c
 +++ b/bsd/dev/arm/km.c
+@@ -41,6 +41,7 @@ struct tty     *km_tty[1] = { 0 };
+  * 'Global' variables, shared only by this file and kmDevice.m.
+  */
+ int             initialized = 0;
++static uint32_t km_native_oops_console;
+ 
+ static int      kmoutput(struct tty * tp);
+ static void     kmstart(struct tty * tp);
+@@ -51,6 +52,9 @@ void
+ kminit(void)
+ {
+ 	km_tty[0] = ttymalloc();
++	/* Native oops snapshots msgbuf; include userspace console diagnostics. */
++	(void)PE_parse_boot_argn("ufs_oops_log", &km_native_oops_console,
++	    sizeof(km_native_oops_console));
+ 	km_tty[0]->t_dev = makedev(12, 0);
+ 	initialized = 1;
+ }
 @@ -199,6 +199,15 @@ kmioctl(dev_t dev, u_long cmd, caddr_t data, int flag, proc_t p)
  		error = EINVAL;
  		break;
@@ -27,12 +45,15 @@ diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c
  int
  kmputc(__unused dev_t dev, char c)
  {
-@@ -357,6 +369,8 @@ kmoutput(struct tty * tp)
+@@ -357,6 +373,11 @@ kmoutput(struct tty * tp)
  		for (cp = buf; cp < &buf[cc]; cp++) {
  			/* output the buffer one charatcer at a time */
  			*cp = *cp & 0x7f;
 +			/* What user space writes to /dev/console also goes to the loader's log. */
 +			loader_log_putc((char)*cp);
++			if (km_native_oops_console == 1) {
++				log_putc((char)*cp);
++			}
  		}
  		if (cc > 1) {
  			console_write((char *)buf, cc);

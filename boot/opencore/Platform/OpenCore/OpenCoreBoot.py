@@ -111,7 +111,12 @@ def payload_of(efi: Path, extra_args: list[str] | None = None, with_loader: bool
     if ramdisk is not None:
         entries.append(('ramdisk', ramdisk.read_bytes()))
     if ramdisk is not None and ramdisk == efi / kernel['RootImage'] and (efi / kernel['Identity']).is_file():
-        entries.append(('identity', (efi / kernel['Identity']).read_bytes()))
+        identity = (efi / kernel['Identity']).read_bytes()
+        try:
+            OcBootImageLib.validate_identity(identity)
+        except OcBootImageLib.ImageError as error:
+            raise Stop(f'Kernel > Identity: {error}') from error
+        entries.append(('identity', identity))
     if kernel['Resident']:
         # (the image the loader copies to its resident place: the root, md0, and the RAM disk md1 -- what was sent over
         # USB to a resident loader, here in the payload: a Darwin system on the phone's flash, its RAM part)

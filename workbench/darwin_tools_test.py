@@ -212,21 +212,26 @@ class Jobs(unittest.TestCase):
                 'MachServices': {'com.apple.fairplaydeviceidentityd': True}}
     KEPT = {'Label': 'com.apple.notifyd', 'Program': '/usr/sbin/notifyd', 'KeepAlive': True,
             'MachServices': {'com.apple.system.notification_center': True}}
+    BLUETOOTH = {'Label': 'com.apple.bluetoothd', 'ProgramArguments': ['/usr/sbin/bluetoothd'],
+                 'KeepAlive': {'SuccessfulExit': False}, 'RunAtLoad': True, 'UserName': 'mobile',
+                 'EnvironmentVariables': {'OS_ACTIVITY_ENABLE_DYNAMIC': '1'},
+                 'MachServices': {'com.apple.bluetooth.xpc': True, 'com.apple.BTAudioHALPlugin.xpc': True}}
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir)
         daemons = self.dir / 'rootfs/System/Library/LaunchDaemons'
         daemons.mkdir(parents=True)
-        for job in (self.FAIRPLAYD, self.IDENTITY, self.KEPT):
+        for job in (self.FAIRPLAYD, self.IDENTITY, self.KEPT, self.BLUETOOTH):
             (daemons / (job['Label'] + '.plist')).write_bytes(plistlib.dumps(job))
-            program = self.dir / 'rootfs' / job['Program'].lstrip('/')
+            program = self.dir / 'rootfs' / (job.get('Program') or job['ProgramArguments'][0]).lstrip('/')
             program.parent.mkdir(parents=True, exist_ok=True)
             program.write_bytes(b'')
 
-    def jobs(self, *labels, rest=False):
+    def jobs(self, *labels, rest=False, policy=None):
         out = self.dir / 'jobs'
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin')}       # (no DARWIN_FW, ALLOW or OSLOG of this shell's)
+        env.update(policy or {})
         subprocess.run([sys.executable, str(self.MKJOBS), *(['--rest'] if rest else []), str(self.dir / 'rootfs'),
                         str(out), *labels], env=env, check=True, stdout=subprocess.DEVNULL)
         return {p.stem: plistlib.loads(p.read_bytes()) for p in out.glob('*.plist')}
@@ -249,6 +254,61 @@ class Jobs(unittest.TestCase):
         identity = jobs['com.apple.fairplaydeviceidentityd']
         self.assertNotIn('ThrottleInterval', identity, 'fairplaydeviceidentityd is another daemon')
         self.assertNotIn('KeepAlive', identity)
+
+    def test_bluetooth_default_unchanged(self):
+        job = self.jobs('com.apple.bluetoothd')['com.apple.bluetoothd']
+        self.assertEqual(job['KeepAlive'], self.BLUETOOTH['KeepAlive'])
+        self.assertNotIn('ThrottleInterval', job)
+
+    def test_bluetooth_opt_in_named_preserves_services_and_identity(self):
+        jobs = self.jobs('com.apple.bluetoothd', 'com.apple.notifyd',
+                         policy={'DARWIN_FW': '/images/ios27', 'BT_RETRY_SECONDS': '600'})
+        job = jobs['com.apple.bluetoothd']
+        self.assertIs(job['KeepAlive'], False)
+        self.assertEqual(job['ThrottleInterval'], 600)
+        for key in ('MachServices', 'ProgramArguments', 'UserName', 'EnvironmentVariables', 'RunAtLoad'):
+            self.assertEqual(job[key], self.BLUETOOTH[key])
+        self.assertNotIn('ThrottleInterval', jobs['com.apple.notifyd'])
+        self.assertIs(jobs['com.apple.notifyd']['KeepAlive'], True)
+
+    def test_bluetooth_opt_in_on_demand(self):
+        jobs = self.jobs('com.apple.notifyd', rest=True,
+                         policy={'DARWIN_FW': '/images/darwin26', 'BT_RETRY_SECONDS': '300'})
+        job = jobs['com.apple.bluetoothd']
+        self.assertIs(job['KeepAlive'], False)
+        self.assertNotIn('RunAtLoad', job)
+        self.assertEqual(job['ThrottleInterval'], 300)
+        self.assertEqual(job['MachServices'], self.BLUETOOTH['MachServices'])
+        self.assertNotIn('ThrottleInterval', jobs['com.apple.fairplaydeviceidentityd'])
+
+    def test_bluetooth_invalid_opt_in_refused_before_output(self):
+        for version, seconds in [('ios27', '0'), ('ios27', '29'), ('ios27', '3601'), ('ios27', '-1'),
+                                 ('ios27', '600.0'), ('ios27', ''), ('ios27', '0600'),
+                                 ('ios27', '600\n'), ('darwin165', '600'), ('unknown', '600')]:
+            with self.subTest(version=version, seconds=seconds):
+                out = self.dir / ('invalid-jobs-' + version + '-' + repr(seconds))
+                result = subprocess.run([sys.executable, str(self.MKJOBS), str(self.dir / 'rootfs'), str(out),
+                                         'com.apple.bluetoothd'], capture_output=True,
+                                        env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                                             'DARWIN_FW': '/images/' + version, 'BT_RETRY_SECONDS': seconds})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(out.exists())
+
+    def test_bluetooth_similarly_named_jobs_not_changed(self):
+        source = self.dir / 'rootfs/System/Library/LaunchDaemons/com.apple.bluetoothuserd.plist'
+        other = dict(self.BLUETOOTH, Label='com.apple.bluetoothuserd')
+        source.write_bytes(plistlib.dumps(other))
+        job = self.jobs('com.apple.bluetoothuserd',
+                        policy={'DARWIN_FW': '/images/ios27', 'BT_RETRY_SECONDS': '600'})['com.apple.bluetoothuserd']
+        self.assertEqual(job['KeepAlive'], other['KeepAlive'])
+        self.assertNotIn('ThrottleInterval', job)
+
+    def test_bluetooth_does_not_shorten_existing_throttle(self):
+        source = self.dir / 'rootfs/System/Library/LaunchDaemons/com.apple.bluetoothd.plist'
+        source.write_bytes(plistlib.dumps(dict(self.BLUETOOTH, ThrottleInterval=1800)))
+        job = self.jobs('com.apple.bluetoothd',
+                        policy={'DARWIN_FW': '/images/ios27', 'BT_RETRY_SECONDS': '600'})['com.apple.bluetoothd']
+        self.assertEqual(job['ThrottleInterval'], 1800)
 
 
 class AeaMetadata(unittest.TestCase):

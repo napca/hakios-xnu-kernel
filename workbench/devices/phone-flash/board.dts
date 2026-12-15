@@ -1,0 +1,10 @@
+/dts-v1/;
+
+// A stand-in for the SDM845 phones' three-channel PMI8998 flash module.
+/ {
+	name = "phone-flash";
+	description = "Test phone, PMI8998 flashlight";
+	soc = "sm7325";
+	features = "torch-pmi8998";
+	torch { flash = <0x3d3>; alarm = <0x224>; };
+};

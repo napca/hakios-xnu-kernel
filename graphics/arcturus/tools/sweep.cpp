@@ -345,6 +345,10 @@ int main(int argc, char** argv) {
                     const auto t1 = std::chrono::steady_clock::now();
                     ok = st != nullptr;
                     if (ok) {
+                        uint64_t hash = 0xcbf29ce484222325ull;
+                        for (uint32_t word : st->words) hash = (hash ^ word) * 0x100000001b3ull;
+                        std::printf("sweep: %s: words fnv %016llx, private memory %u, registers %u\n", f.name.c_str(),
+                                    (unsigned long long)hash, st->stage.k.pvtmemSize, st->stage.k.maxReg);
                         std::printf("sweep: %s: %u instruction words in %.0f ms%s\n", f.name.c_str(), st->stage.k.numWords,
                                     std::chrono::duration<double, std::milli>(t1 - t0).count(), gHaveKnown ? ", its buffer known" : "");
                         const Kernel& k = st->stage.k;

@@ -22,6 +22,12 @@ typedef struct {
 	uint32_t a; uint16_t b; uint16_t c; uint8_t d[8];
 } efi_guid;
 
+#define EFI_HAKIOS_USB_IDLE_GUID { 0x8045963e, 0x10c5, 0x4a45, { 0x81, 0x22, 0x9c, 0x96, 0x22, 0x65, 0x55, 0x01 } }
+struct efi_hakios_usb_idle {
+	uint32_t version, size;
+	uint64_t flags;
+};
+
 typedef struct {
 	uint64_t signature; uint32_t revision; uint32_t header_size; uint32_t crc32; uint32_t reserved;
 } efi_table_header;

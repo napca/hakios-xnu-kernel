@@ -5,8 +5,8 @@
  * called from here and from nowhere else, whatever the board: a driver decides for itself whether it
  * has anything to do -- its boot argument asks for it, the board lists its feature
  * (hakios_board_has()), the SoC file says where its blocks are -- and returns at once if not. So the
- * list has no conditions but one: which touch controller's driver feeds /dev/hakios-touch, since a
- * board has one.
+ * normal list only selects the touch controller by board. The storage-only diagnostic is an early
+ * allowlist, not another driver's opt-out: no peripheral start function is entered in that mode.
  *
  * A new driver is one more line here, after what it needs: the board first, then the processor, then
  * what a person touches and sees, then what talks to the other processors -- and a symbol of its own in
@@ -22,6 +22,7 @@
 #include <sys/board/virtio_blk.h>
 
 #include "board.h"
+#include "peripheral.h"
 #include "kconfig.h"                    /* (the configuration: CONFIG_NAME 1 or 0, tools/gen_headers.py) */
 #include "log.h"
 
@@ -32,7 +33,11 @@ extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
+extern void hakios_usb_init(void);              /* bsd/dev/board/usb.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
+extern void mi8_rproc_init(void);               /* bsd/dev/board/mi8_rproc.c */
+extern void mi8_audio_sink_init(void);          /* bsd/dev/board/mi8_audio_sink.c */
+extern void hakios_firmware_probe(void);        /* bsd/dev/board/firmware_probe.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -52,6 +57,12 @@ touch_controller_init(void)
 		} else {
 			hakios_say("touch: this board's FocalTech FT5x06-family touch screen has no driver in this kernel (CONFIG_TOUCH_FT5X06)\n");
 		}
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_NOVATEK)) {
+		if (CONFIG_TOUCH_NVT) {
+			hakios_novatek_init();
+		} else {
+			hakios_say("touch: this board's Novatek touch screen has no driver in this kernel (CONFIG_TOUCH_NVT)\n");
+		}
 	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX)) {
 		if (CONFIG_TOUCH_GOODIX) {
 			hakios_goodix_init();
@@ -67,9 +78,24 @@ touch_controller_init(void)
 void
 hakios_drivers_init(void)
 {
+	int32_t probe = 0;
+
 	/* (a kernel made without some drivers says so first: a part that does nothing for that is not a fault) */
 	if (KCONFIG_OFF[0] != 0) {
 		hakios_say("kconfig: made of %s, without %s\n", KCONFIG_MADE_OF, KCONFIG_OFF);
+	}
+	/* firmware_probe=1: storage-only reads of modem firmware; skips ALL other driver startup, even if requested.
+	 * Any other nonzero value still isolates startup but performs no probe (fail closed on a bad mode). */
+	if (PE_parse_boot_argn("firmware_probe", &probe, sizeof(probe)) && probe != 0) {
+		hakios_say("drivers: firmware_probe=%d: storage-only isolation; peripheral startup suppressed\n", probe);
+		hakios_board_init();
+		if (probe == 1 && CONFIG_QCOM_UFS) {
+			hakios_ufs_init();
+			hakios_firmware_probe();
+		} else {
+			hakios_say("drivers: firmware probe not run (mode must be 1 and CONFIG_QCOM_UFS enabled)\n");
+		}
+		return;
 	}
 	/* what everything else reads */
 	hakios_input_init();           /* /dev/hakios-touch: the queue every source of touches and keys feeds */
@@ -101,7 +127,7 @@ hakios_drivers_init(void)
 		hakios_rtc_init();  /* the PMIC's clock, read once for process 1: hw.rtc_seconds (rtc=0: not read) */
 	}
 	if (CONFIG_BATTERY_FROM_LOADER) {
-		hakios_battery_init();  /* boot-arg battery=1: the charger's state, from the loader */
+		hakios_battery_init();  /* battery=1: loader cache or a board-declared native fuel gauge */
 	}
 	if (CONFIG_QCOM_UFS) {
 		hakios_ufs_init();  /* the phone's storage, read only */
@@ -130,6 +156,12 @@ hakios_drivers_init(void)
 
 	/* sound, and the parts that are looked at or switched by hand */
 	hakios_audio_init();           /* /dev/hakios-audio: what Darwin plays, to a sink */
+	if (hakios_mi8_audio_startup_ready(hakios_board())) {
+		mi8_audio_sink_init();
+	}
+	if (hakios_wcn3990_startup_ready(hakios_board()) || hakios_mi8_audio_startup_ready(hakios_board())) {
+		mi8_rproc_init();
+	}
 	if (CONFIG_VIRTIO_SOUND) {
 		hakios_virtio_sound_init();  /* boot-arg virtio_sound=1: QEMU's sound device */
 	}
@@ -158,6 +190,9 @@ hakios_drivers_init(void)
 	/* storage that is not the phone's own */
 	if (CONFIG_VIRTIO_BLK) {
 		hakios_virtio_blk_init();  /* /dev/rvblk0: a disk image of the host (QEMU) */
+	}
+	if (CONFIG_USB_DWC3_SDM845) {
+		hakios_usb_init();  /* boot-arg usb=1/2: imported SDM845 DWC3 path, not yet qualified */
 	}
 	if (CONFIG_SPARSE_IMAGE) {
 		hakios_sparse_init();  /* /dev/rsp0: part of an image too big to hold */

@@ -6,6 +6,18 @@
 
 High-throughput userspace GPU execution engine, PM4 command stream compiler, and adaptive tile-memory scheduler targeting Qualcomm Adreno A6xx/A7xx GPUs on **hakios**.
 
+Host AIR tests use LLVM **21** (`tools/llvm-as.py` prefers `llvm-as-21`,
+then common Linux LLVM 21 paths). Set `LLVM_AS=/path/to/llvm-as` to override;
+its major version is checked. LLVM 23 emits a module record the retained Mesa
+25.0.7 reader does not support. The selected writer/version is tracked, so
+changing it rebuilds generated `out/host/kernels/*.bc`. No LLVM host tool is
+required for a cross-only `out/ios/libarcturus-engine.a` build or non-Mesa tests.
+Expected shader headers are not implicitly regenerated: use `make fixtures`,
+`make air-fixtures` or `make bitcode-fixtures` explicitly and review the diff.
+
+How CoreAnimation on iOS 27 draws through it: `Documentation/metal-glass.md`. The plug-in that serves it is
+`runtime/ArcturusEngineCA.m`.
+
 Arcturus Engine translates high-level graphics and compute workloads directly into native Adreno PM4 Indirect Buffer streams, driving hardware submission via the kernel DRM/MSM transport (`iokit_transport.cpp` / `gpu.cpp`) without an intermediate Vulkan or OpenGL driver layer.
 
 ---

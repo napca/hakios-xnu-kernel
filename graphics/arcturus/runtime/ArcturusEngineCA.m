@@ -110,6 +110,8 @@
 
 #include "arcturus-engine/arcturus_engine.h"
 #include "ca_paths.h"
+#include "profile_args.h"
+#include "boot_timing.h"
 
 static void hm_prewarm_start(void);
 
@@ -122,6 +124,8 @@ static int hm_print_fd = -1;    /* where hm_print writes: stderr or the console 
  * stdout is nowhere, so the window server's lines -- the client this plug-in is for -- reached no log while they went
  * to stdout; one write keeps two threads' lines from interleaving. Flushed every time for the same reason as before:
  * the processes that reach a refusal are the ones that then abort, and a line not written dies with them. */
+#include "profile_log.h"
+#include "chip_name.h"
 static void
 hm_print(const char *fmt, ...)
 {
@@ -139,6 +143,24 @@ hm_print(const char *fmt, ...)
 		line[sizeof(line) - 2] = '\n';   /* (cut: the line still ends where a line ends) */
 	}
 	va_end(ap);
+	/* Opt-in low-volume capture: preserve canary warnings independently of the
+		 * timing budget. This changes logging only, not command or fence behavior. */
+	{
+		static int focused = -1;
+		static unsigned timedLines;
+		if (focused < 0) {
+			char args[1024] = {0};
+			size_t size = sizeof(args) - 1;
+			focused = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+			    strstr(args, "metal_profile_focus=1") != NULL;
+		}
+		if (focused) {
+			const char *message = line + n;
+			if (!hm_profile_log_selected(getprogname(), message)) return;
+			if (hm_profile_log_timing(message) &&
+			    __atomic_fetch_add(&timedLines, 1, __ATOMIC_RELAXED) >= 240) return;
+		}
+	}
 	/* An application's stderr is /dev/null (a launchd job's is the log); there the line goes to the console instead, as
 	 * libhakios.sb.dylib's does in the programs it is given to, so that what this plug-in says inside Maps is read too */
 	{
@@ -156,6 +178,23 @@ hm_print(const char *fmt, ...)
 		}
 		hm_print_fd = fd;
 		(void)!write(fd, line, strlen(line));
+		{
+			static io_connect_t bgpu_conn = IO_OBJECT_NULL;
+			static int bgpu_tried = 0;
+			if (!bgpu_tried) {
+				bgpu_tried = 1;
+				io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+				if (svc != IO_OBJECT_NULL) {
+					IOServiceOpen(svc, mach_task_self(), 0, &bgpu_conn);
+					IOObjectRelease(svc);
+				}
+			}
+			if (bgpu_conn != IO_OBJECT_NULL) {
+				size_t len = strlen(line);
+				if (len > 511) len = 511;
+				IOConnectCallMethod(bgpu_conn, 99, NULL, 0, line, len + 1, NULL, NULL, NULL, NULL);
+			}
+		}
 	}
 }
 
@@ -453,6 +492,92 @@ hm_now_us(void)
 {
 	return (uint64_t)(hm_now() * 1e6);
 }
+
+/* Bounded CPU startup diagnostics only. Deliberately never calls hm_fps_on,
+ * changes compilation policy, or requests GPU timing/completion waits. */
+struct hm_boot_timed {
+	uint64_t began;
+	unsigned sequence;
+	unsigned kind;
+};
+
+enum {
+	HM_BOOT_deviceInit, HM_BOOT_functionAIR, HM_BOOT_computePipeline,
+	HM_BOOT_renderPipeline, HM_BOOT_sourceLibrary, HM_BOOT_stitchedLibrary,
+	HM_BOOT_commit, HM_BOOT_KINDS
+};
+static const char *const hm_boot_names[] = {
+	"deviceInit", "functionAIR", "computePipeline", "renderPipeline",
+	"sourceLibrary", "stitchedLibrary", "commit"
+};
+static struct { uint64_t calls, total, maximum; } hm_boot_stats[HM_BOOT_KINDS];
+
+static struct hm_boot_timed
+hm_boot_timed_begin(unsigned kind)
+{
+	static dispatch_once_t once;
+	static int enabled;
+	static unsigned used;
+	struct hm_boot_timed timed = { 0, 0, kind };
+	dispatch_once(&once, ^{
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+		enabled = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 &&
+		    hm_boot_timing_selected(args, getprogname());
+	});
+	if (!enabled) return timed;
+	timed.sequence = hm_boot_timing_claim(&used);
+	timed.began = hm_now_us();
+	if (timed.sequence != 0) {
+		hm_print("boot-time: begin %u %s at %llu main %d\n", timed.sequence, hm_boot_names[kind],
+		    (unsigned long long)timed.began, pthread_main_np() != 0);
+	}
+	/* Retain cumulative CPU evidence in the late ring window too: the native
+	 * snapshots may not retain every early begin/end. Totals are inclusive,
+	 * overlap across threads/nested scopes, and are NOT critical-path time. */
+	if (kind == HM_BOOT_commit) {
+		static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+		static uint64_t last;
+		static unsigned summaries;
+		bool report = false;
+		if (pthread_mutex_trylock(&lock) == 0) {
+			if (summaries < 12 && (last == 0 || timed.began - last >= 10000000)) {
+				last = timed.began;
+				summaries++;
+				report = true;
+			}
+			pthread_mutex_unlock(&lock);
+		}
+		if (report) for (unsigned i = 0; i < HM_BOOT_KINDS; i++) {
+			hm_print("boot-time: totals %s at %llu calls %llu inclusive %llu max %llu us\n", hm_boot_names[i],
+			    (unsigned long long)timed.began,
+			    (unsigned long long)__atomic_load_n(&hm_boot_stats[i].calls, __ATOMIC_RELAXED),
+			    (unsigned long long)__atomic_load_n(&hm_boot_stats[i].total, __ATOMIC_RELAXED),
+			    (unsigned long long)__atomic_load_n(&hm_boot_stats[i].maximum, __ATOMIC_RELAXED));
+		}
+	}
+	return timed;
+}
+
+static void
+hm_boot_timed_end(struct hm_boot_timed *timed)
+{
+	if (timed->began == 0) return;
+	const uint64_t now = hm_now_us();
+	const uint64_t elapsed = now - timed->began;
+	__atomic_fetch_add(&hm_boot_stats[timed->kind].calls, 1, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&hm_boot_stats[timed->kind].total, elapsed, __ATOMIC_RELAXED);
+	uint64_t maximum = __atomic_load_n(&hm_boot_stats[timed->kind].maximum, __ATOMIC_RELAXED);
+	while (maximum < elapsed && !__atomic_compare_exchange_n(&hm_boot_stats[timed->kind].maximum,
+	    &maximum, elapsed, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+	if (timed->sequence != 0) {
+		hm_print("boot-time: end %u %s at %llu elapsed %llu us\n", timed->sequence, hm_boot_names[timed->kind],
+		    (unsigned long long)now, (unsigned long long)elapsed);
+	}
+}
+
+#define HM_BOOT_TIMED(name) \
+	struct hm_boot_timed hm_boot_timed_ __attribute__((cleanup(hm_boot_timed_end), unused)) = hm_boot_timed_begin(HM_BOOT_##name)
 
 static void
 hm_main_timed_end(struct hm_main_timed *timed)
@@ -2513,6 +2638,7 @@ hm_ca_nearest(NSString *frag)
 static NSData *
 hm_bitcode_for(id function, NSString *pipeline, BOOL vertex)
 {
+	HM_BOOT_TIMED(functionAIR);
 	static unsigned said;
 	NSString *name = [function respondsToSelector:@selector(name)] ? [function name] : nil, *label = nil, *chosen = nil;
 	NSData *own = ((NSData *(*)(id, SEL))objc_msgSend)(function, sel_getUid("bitcodeData")), *variant = nil;
@@ -3145,6 +3271,7 @@ hm_shared_cache_parent(const char *dir)
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port
 {
+	HM_BOOT_TIMED(deviceInit);
 	/* (hakios) the window server is shown the device, and the processes of hm_shown(): every other client of this
 	 * image's Metal (SpringBoard through SiriUICore, mediaserverd, ...) finds pipeline libraries made for Apple's GPUs
 	 * with no default.metallib beside them and aborts, while without a device it takes the road it takes today.
@@ -3238,7 +3365,8 @@ hm_shared_cache_parent(const char *dir)
 	}
 	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
 	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
-	_name = [[NSString alloc] initWithFormat:@"Adreno 642L (Arcturus Engine 2.0, chip %#llx)", (unsigned long long)arcturus_engine_gpu_id(_gpu)];
+	const uint64_t chip = arcturus_engine_gpu_id(_gpu);
+	_name = [[NSString alloc] initWithFormat:@"%s (Arcturus Engine 2.0, chip %#llx)", hm_chip_name(chip), (unsigned long long)chip];
 	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
 	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
 	 * the object because the pointer is handed out for as long as the device lives. */
@@ -3898,6 +4026,7 @@ hm_function_constants_declared(id function, arcturus_engine_constant *out, unsig
 
 - (id)hakiosPipelineForFunction:(id)function descriptor:(id)descriptor error:(NSError **)error
 {
+	HM_BOOT_TIMED(computePipeline);
 	HM_MAIN_TIMED("newComputePipelineState");
 	SEL bitcode = sel_getUid("bitcodeData");
 	NSData *air;
@@ -4285,6 +4414,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
 
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error
 {
+	HM_BOOT_TIMED(renderPipeline);
 	HM_MAIN_TIMED("newRenderPipelineState");
 	const double linkBegan = hm_now();   /* (the "linked" line says how long making the pipeline took: a frame waits for it) */
 	SEL bitcode = sel_getUid("bitcodeData");
@@ -4589,6 +4719,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
  * and the base's NSError says so. */
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error
 {
+	HM_BOOT_TIMED(sourceLibrary);
 	HM_MAIN_TIMED("newLibraryWithSource");
 	NSError *mine = nil;
 	id library = [super newLibraryWithSource:source options:options error:&mine];
@@ -4608,6 +4739,7 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, arcturus_engine_li
  * of it, since a pipeline then links its functions (hm_linked_of) */
 - (id)newLibraryWithStitchedDescriptor:(id)descriptor error:(NSError **)error
 {
+	HM_BOOT_TIMED(stitchedLibrary);
 	HM_MAIN_TIMED("newLibraryWithStitchedDescriptor");
 	struct objc_super up = { self, [self superclass] };
 	NSError *mine = nil;
@@ -6994,6 +7126,9 @@ hm_touch_lat_on(void)
 	if (_cb != NULL) {
 		arcturus_engine_cb_skip_refused(_cb, !hm_strict());
 		arcturus_engine_cb_set_profile(_cb, hm_fps_on());
+		const BOOL noDedup = hm_boot_arg_set("metal_nodedup=1");
+		arcturus_engine_cb_set_dedup_regs(_cb, !noDedup);
+		if (noDedup) HM_ONCE("full per-draw state, register/program deduplication disabled (metal_nodedup=1)\n");
 		arcturus_engine_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
 		arcturus_engine_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		arcturus_engine_cb_set_gmem_max_tiles(_cb, hm_gmem_max_tiles());
@@ -7786,7 +7921,11 @@ hm_fps_on(void)
 	static int on = -1;
 
 	if (on < 0) {
-		on = hm_boot_arg_set("metal_fps");
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+
+		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && hm_profile_args_on(args) &&
+		    hm_profile_process_selected(args, getprogname());
 	}
 	return on != 0;
 }
@@ -8057,11 +8196,14 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 		const double per = hm_fps.buffers ? (double)hm_fps.buffers : 1.0;
 
 		hm_print("fps: %.1f frames/s over %.1f s (%u presented, %u command buffers); GPU busy %.0f ms (%.0f%%), -commit on the "
-			 "caller's thread %.0f ms, commit to completion %.1f ms on average, %.1f at most; a buffer holds %.1f passes "
-			 "(each with its flush and wait for idle), %.1f draws, %.1f dispatches, %.1f copies or clears; %.1f passes in GMEM "
-			 "(%.1f tiles, %.1f of the passes binned)\n",
+			 "caller's thread %.0f ms, commit to completion %.1f ms on average, %.1f at most\n",
 			 hm_fps.presents / span, span, hm_fps.presents, hm_fps.buffers, hm_fps.gpu * 1e3, 100.0 * hm_fps.gpu / span,
-			 hm_fps.commit * 1e3, hm_fps.buffers ? hm_fps.latency * 1e3 / hm_fps.buffers : 0.0, hm_fps.latencyMax * 1e3,
+			 hm_fps.commit * 1e3, hm_fps.buffers ? hm_fps.latency * 1e3 / hm_fps.buffers : 0.0, hm_fps.latencyMax * 1e3);
+		/* Keep each summary below the native diagnostic bridge's 511-byte
+		 * payload limit, including the process prefix. No trailing GMEM facts
+		 * or slow-pass timings should disappear merely because a line was long. */
+		hm_print("fps: ... work per buffer: %.1f passes (each with its flush and wait for idle), %.1f draws, %.1f dispatches, "
+			 "%.1f copies or clears; %.1f passes in GMEM (%.1f tiles, %.1f of the passes binned)\n",
 			 hm_fps.passes / per, hm_fps.draws / per, hm_fps.dispatches / per, hm_fps.copies / per, hm_fps.gmemPasses / per,
 			 hm_fps.tiles / per, hm_fps.binnedPasses / per);
 		if (hm_fps.gapsOnTime + hm_fps.gapsLate + hm_fps.gapsStall != 0) {
@@ -8117,10 +8259,8 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 		}
 		if (hm_fps.slowest[0].us > 0) {
 			static const char *const kinds[] = {"draw", "copy", "clear", "dispatch"};
-			char line[1024];
-			size_t n = 0;
-
-			for (int k = 0; k < 4 && hm_fps.slowest[k].us > 0 && n < sizeof(line) - 1; k++) {
+			hm_print("fps: ... passes timed by the GPU: %.0f ms in all\n", hm_fps.passUs / 1e3);
+			for (int k = 0; k < 4 && hm_fps.slowest[k].us > 0; k++) {
 				char tiles[128] = "";
 
 				if (hm_fps.slowest[k].tiles != 0) {
@@ -8129,13 +8269,11 @@ hm_fps_note(BOOL present, double gpu, double latency, arcturus_engine_cb *cb)
 					/* (why it stayed in sysmem: SpringBoard's "home" pass, 1127x2438 and 33 draws, did with no reason seen) */
 					snprintf(tiles, sizeof(tiles), " in sysmem (%s)", hm_fps.slowest[k].why);
 				}
-				n += (size_t)snprintf(line + n, sizeof(line) - n, "%s %s %ux%u%s%u%s %.2f ms", k ? ";" : "",
+				hm_print("fps: ... slow pass %d: %s %ux%u%s%u%s %.2f ms\n", k + 1,
 						      kinds[hm_fps.slowest[k].kind & 3], hm_fps.slowest[k].width, hm_fps.slowest[k].height,
 						      hm_fps.slowest[k].kind == 0 ? " draws " : " ", hm_fps.slowest[k].kind == 0 ? hm_fps.slowest[k].draws : 0,
 						      tiles, hm_fps.slowest[k].us / 1e3);
-				n = MIN(n, sizeof(line) - 1);   /* (snprintf says what it would have written: never past the line) */
 			}
-			hm_print("fps: ... passes timed by the GPU: %.0f ms in all; the slowest:%s\n", hm_fps.passUs / 1e3, line);
 		}
 		for (int shown = 0; shown < 8; shown++) {
 			int best = -1;
@@ -8488,7 +8626,7 @@ hm_timeline_on(void)
 	static int on = -1;
 
 	if (on < 0) {
-		on = hm_boot_arg_set("metal_fps=timeline");
+		on = hm_fps_on() && hm_boot_arg_set("metal_fps=timeline");
 	}
 	return on != 0;
 }
@@ -8538,6 +8676,7 @@ hm_completed(arcturus_engine_cb *cb, void *context)
 
 - (void)commit
 {
+	HM_BOOT_TIMED(commit);
 	HM_MAIN_TIMED("commit");
 	BOOL met = YES;
 

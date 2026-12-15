@@ -62,7 +62,8 @@ std::vector<uint8_t> bitcodeOf(const char* name) {
 // every field of a Kernel A compiled here against its fixture B, the words included (NAME for the messages)
 void compareKernelFields(const char* name, const Kernel& a, const Kernel& b, bool fragment = false) {
     CHECK_EQ(a.numWords, b.numWords);
-    CHECK(memcmp(a.words, b.words, 4 * std::min(a.numWords, b.numWords)) == 0);
+    if (std::min(a.numWords, b.numWords) != 0)
+        CHECK(memcmp(a.words, b.words, 4 * std::min(a.numWords, b.numWords)) == 0);
     CHECK_EQ(a.instrlen, b.instrlen);
     CHECK_EQ(a.constlen, b.constlen);
     CHECK_EQ(a.maxReg, b.maxReg);
@@ -81,7 +82,8 @@ void compareKernelFields(const char* name, const Kernel& a, const Kernel& b, boo
     CHECK_EQ(a.localIdRegid, b.localIdRegid);
     CHECK_EQ(a.workGroupIdRegid, b.workGroupIdRegid);
     CHECK_EQ(a.numImmediates, b.numImmediates);
-    CHECK(memcmp(a.immediates, b.immediates, 4 * std::min(a.numImmediates, b.numImmediates)) == 0);
+    if (std::min(a.numImmediates, b.numImmediates) != 0)
+        CHECK(memcmp(a.immediates, b.immediates, 4 * std::min(a.numImmediates, b.numImmediates)) == 0);
     CHECK_EQ(a.immediatesOffsetVec4, b.immediatesOffsetVec4);
     CHECK_EQ(a.driverParamsOffsetVec4, b.driverParamsOffsetVec4);
     CHECK_EQ(a.numUbos, b.numUbos);
@@ -1471,6 +1473,30 @@ TEST(a_stage_compiled_without_the_preamble_is_taken_only_when_it_spills_less) {
     CHECK(preferWithoutPreamble(with, without));    // as much spilled, fewer registers
     without.pvtmemSize = 1024, without.maxReg = 10;
     CHECK(!preferWithoutPreamble(with, without));   // more spilled, whatever its registers
+}
+
+// This fixture necessarily enters the private-memory preamble retry. Its words
+// were retained before call-local translation reuse; the retry must start from
+// pristine NIR and keep metadata alive after the first attempt is destroyed.
+TEST(a_preamble_retry_reuses_translation_without_changing_code_or_ownership) {
+    if (!hasCompiler()) return;
+    auto bc = bitcodeOf("tri_pvt_fs");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+    for (unsigned i = 0; i < 3; i++) {
+        std::string why;
+        auto stage = compileStage(bc.data(), bc.size(), &why);
+        CHECK(stage != nullptr);
+        if (stage == nullptr) continue;
+        uint64_t hash = 0xcbf29ce484222325ull;
+        for (uint32_t word : stage->words) hash = (hash ^ word) * 0x100000001b3ull;
+        CHECK_EQ(hash, 0xb0c5804201070fceull);
+        CHECK_EQ(stage->words.size(), size_t(96));
+        CHECK_EQ(stage->stage.k.pvtmemSize, 512u);
+        CHECK(stage->stage.k.words == stage->words.data());
+        CHECK(stage->stage.k.name == stage->name.c_str());
+        CHECK(stage->name == "tri_pvt_fs");
+    }
 }
 
 // whether a stage writes its device buffers, which decides whether its draws may be replayed tile by tile in GMEM:

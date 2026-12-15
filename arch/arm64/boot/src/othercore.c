@@ -248,6 +248,7 @@ static void clean_dcache(uint64_t start, uint64_t end);
 static void flush_dcache(uint64_t start, uint64_t end);
 
 /* What the kernel shows a watching loader (struct loader_live in XNU's loader_return.c). */
+#include "../../../../drivers/board/usb_owner.h"
 struct kernel_live {
 	uint64_t magic;                 /* "XNULIVE!" */
 	uint64_t heartbeat;             /* goes up every 10 seconds while the kernel is alive */
@@ -263,7 +264,10 @@ struct kernel_live {
 	uint64_t magic4;                /* "XNULIVE4": the kernel is new enough to have what follows */
 	uint64_t screen_seq;            /* odd while the kernel changes SCREEN and SCREEN_GEOMETRY */
 	uint64_t screen_geometry;       /* width | height << 16 | bytes per row << 32 of the frame at SCREEN; 0: SCREEN's own */
+	uint64_t magic5;
+	struct hakios_usb_owner usb_owner;
 };
+#define KERNEL_LIVE_MAGIC5      0x354556494c554e58ULL
 #define KERNEL_LIVE_MAGIC3      0x334556494c554e58ULL
 #define KERNEL_LIVE_MAGIC4      0x344556494c554e58ULL
 
@@ -360,6 +364,7 @@ static uint64_t host_last_cmd;
 static const struct kernel_live *running_live;
 static uint64_t running_slide;
 static void usb_poll_command(void);
+static void usb_offer_to_kernel(const struct kernel_live *live);
 
 static uint64_t
 seconds_since(uint64_t then)

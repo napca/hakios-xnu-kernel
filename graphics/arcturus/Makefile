@@ -62,11 +62,12 @@ endif
 CORE      = src/pm4.cpp src/gpu.cpp src/command.cpp src/compute.cpp src/texture.cpp src/render.cpp src/link.cpp src/compiler.cpp src/metallib.cpp src/c_api.cpp
 HOST      = $(CORE) src/fake_gpu.cpp
 TESTS     = $(wildcard validation/*_test.cpp) validation/main.cpp
+RUNTIME_TEST_HEADERS = runtime/ca_paths.h runtime/profile_args.h runtime/profile_log.h runtime/chip_name.h runtime/boot_timing.h
 
 .PHONY: test tsan asan check ios darwin clean sweep helper helper-test
 
 # (and the front end's archive: a test binary linked before the front end changed passed or failed for the old one)
-$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp) $(wildcard validation/fixtures/*.hpp) validation/test.hpp runtime/ca_paths.c runtime/ca_paths.h \
+$(HOSTOUT)/tests: $(HOST) $(TESTS) $(wildcard include/arcturus-engine/*.hpp) $(wildcard validation/fixtures/*.hpp) validation/test.hpp runtime/ca_paths.c $(RUNTIME_TEST_HEADERS) \
 		$(if $(strip $(MESA)),$(MESA_BUILD)/src/compiler/air/libair.a)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -pthread -o $@ $(HOST) $(TESTS) $(HOSTLIBS)
@@ -120,7 +121,18 @@ IOS_CXXFLAGS += -DARCTURUS_ENGINE_CACHE_BUILD='"$(IOS_CACHE_BUILD)"'
 endif
 endif
 
-out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/arcturus-engine/*.hpp)
+# Source timestamps alone do not identify this archive: switching arm64/arm64e,
+# compiler flags or the Mesa archives changes its ABI and embedded cache key.
+# Keep the stamp's time when the configuration is unchanged (no forced rebuild).
+.PHONY: ios-config-force
+out/ios/obj/build-config: ios-config-force
+	@mkdir -p $(dir $@)
+	@printf '%s\n' '$(IOS_ARCH)' '$(IOS_CXX)' '$(IOS_CXXFLAGS)' '$(IOS_AR)' '$(IOS_LIBS)' > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@
+
+out/ios/libarcturus-engine.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wildcard include/arcturus-engine/*.hpp) \
+		Makefile tools/compiler.mk out/ios/obj/build-config validation/fixtures/null_fs_bc.hpp \
+		$(if $(strip $(MESA)),$(filter %.a,$(ARCTURUS_ENGINE_IOS_MESA_LIBS)))
 	@mkdir -p out/ios/obj
 	cd out/ios/obj && for f in $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp; do \
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
@@ -139,9 +151,14 @@ out/ios/arcturus-engine-tests: validation/main.cpp validation/render_test.cpp va
 	$(IOS_CXX) $(IOS_CXXFLAGS) -Iinclude -Ivalidation -o $@ validation/main.cpp validation/render_test.cpp out/ios/libarcturus-engine.a $(IOS_LIBS) \
 		-framework IOKit -framework CoreFoundation -framework IOSurface -Wl,-U,_hakios_bench_mark
 
+# Retained bitcode headers are test inputs too: regeneration must be explicit.
+.PHONY: bitcode-fixtures
+bitcode-fixtures: $(wildcard validation/fixtures/*_bc.hpp)
+ifneq ($(filter bitcode-fixtures,$(MAKECMDGOALS)),)
 # a kernel's bitcode as a header, for a probe that compiles it on the phone (our own kernels only: tools/kernels/*.ll)
 validation/fixtures/%_bc.hpp: out/host/kernels/%.bc tools/bc-header.py
 	python3 -I tools/bc-header.py $< $* > $@
+endif
 
 CARGO     ?= $(or $(shell command -v cargo 2>/dev/null),$(firstword $(wildcard $(HOME)/.rustup/toolchains/*/bin/cargo)))
 RUSTC     ?= $(or $(shell command -v rustc 2>/dev/null),$(patsubst %/cargo,%/rustc,$(CARGO)))

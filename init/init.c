@@ -119,6 +119,28 @@ synthetic_dir(const char *path)
 }
 
 /*
+ * Normal boot's RequireSuccess cache-loader task cannot use the old empty xpc
+ * overlay. Opt-in to a real cache generated from this image's selected jobs,
+ * bound read-only over the system directory, never written to the flash root.
+ */
+static void
+mount_launchd_job_cache(void)
+{
+	const char *enabled = boot_arg("launchd_job_cache");
+	struct stat st;
+	if (enabled == NULL || strcmp(enabled, "1") != 0) {
+		return;
+	}
+	if (stat(in_image("/xpc/launchd.plist"), &st) != 0 ||
+	    (st.st_mode & S_IFMT) != S_IFREG || st.st_size < 8) {
+		check(0, "selected launchd job cache is missing; no empty cache substituted");
+		return;
+	}
+	check(bind_dir(in_image("/xpc"), "/System/Library/xpc"),
+	    "selected launchd job cache bound read only (RAM image, not flash writes)");
+}
+
+/*
  * root_apfs=DEV: the root is to be the Darwin root volume on /dev/DEV -- the phone's flash, read
  * only.  The kernel has started off the boot volume of flashboot.apfs (the resident image, md0,
  * its first container: stage0, firmware, mount points; the OS cryptex with the dyld shared cache
@@ -1053,6 +1075,8 @@ static int host_rtc_offset_known;
  * unpacked again (var_store). The first time, that stretch is no container yet: it gets the empty one this image
  * carries (/etc/var-apfs.tmpl, tools/apfs/mkvarapfs.py: the 79 blocks mkapfs writes), and then the store's
  * last archive is moved into it (restore_var). A volume that does not mount leaves the memory filesystem, as before.
+ * var_apfs=mount is different: mount an already initialized volume without calling the formatter, and stop the
+ * boot if it cannot mount. Persistent-data boots must not silently start with disposable RAM storage.
  */
 #define VAR_APFS_DEV    "/dev/ufs_darwin_var"
 #define VAR_APFS_RAW    "/dev/rufs_darwin_var"
@@ -1162,14 +1186,21 @@ static int
 mount_var_apfs(void)
 {
 	const char *wanted = boot_arg("var_apfs");
+	int mount_only = wanted != NULL && strcmp(wanted, "mount") == 0;
 
-	if (wanted == NULL || (strcmp(wanted, "1") != 0 && strcmp(wanted, "format") != 0)) {
+	if (wanted == NULL || (!mount_only && strcmp(wanted, "1") != 0 && strcmp(wanted, "format") != 0)) {
 		return 0;
 	}
-	if (!var_apfs_format(strcmp(wanted, "format") == 0)) {
+	if (!mount_only && !var_apfs_format(strcmp(wanted, "format") == 0)) {
 		return 0;
 	}
 	if (mount("apfs", "/private/var", 0, (void *)(VAR_APFS_DEV ",rw")) != 0) {
+		if (mount_only) {
+			printf("  mount %s on /private/var read-write: %s -- persistent data required; boot stopped\n",
+			    VAR_APFS_DEV, strerror(errno));
+			reboot(8 /* RB_HALT */);
+			_exit(1);
+		}
 		printf("  mount %s on /private/var read-write: %s -- a memory filesystem instead\n", VAR_APFS_DEV, strerror(errno));
 		return 0;
 	}
@@ -1425,6 +1456,102 @@ is_launchservices_file(const char *name)
 	return 0;
 }
 
+/* Unlike first_line(), an identity must not accept a truncated or partial read.
+ * A malformed real image ID is not permission to use the legacy fallback. */
+static int
+image_identity_file(const char *path, char *out, size_t size)
+{
+	char text[129];
+	size_t used = 0, len;
+	ssize_t n;
+	int fd = open(path, O_RDONLY, 0);
+
+	if (fd < 0) {
+		return errno == 2 /* ENOENT (Darwin) */ ? 0 : -1;
+	}
+	while (used < sizeof(text) && (n = read(fd, text + used, sizeof(text) - used)) > 0) {
+		used += (size_t)n;
+	}
+	close(fd);
+	if (used == sizeof(text) || n < 0) {
+		return -1;
+	}
+	len = used;
+	if (len && text[len - 1] == '\n') {
+		len--;
+	}
+	if (len && text[len - 1] == '\r') {
+		len--;
+	}
+	if (!len || len >= size) {
+		return -1;
+	}
+	for (size_t i = 0; i < len; i++) {
+		char c = text[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		    c == '-' || c == '_' || c == '.' || c == ':')) {
+			return -1;
+		}
+	}
+	memcpy(out, text, len);
+	out[len] = 0;
+	return 1;
+}
+
+static int
+launchservices_image_identity(char *out, size_t size)
+{
+	int real = image_identity_file(IMAGE_ID, out, size);
+	const char *selected, *root;
+	unsigned char expected[4096], actual[4096];
+	ssize_t n;
+	int fd;
+
+	if (real != 0) {
+		return real > 0;
+	}
+	selected = boot_arg("legacy_system_id");
+	if (!var_is_apfs || selected == NULL || strcmp(selected, "1") != 0) {
+		return 0;
+	}
+	root = boot_arg("root_apfs");
+	if (root == NULL || strcmp(root, "ufs_darwin") != 0) {
+		return 0;
+	}
+	/* This opt-in is only staged after the one-shot runner verifies the ENTIRE
+	 * protected 12-GiB prefix. Recheck its container header here, without writes.
+	 * The helper's ID is that prefix's SHA-256, not a newly invented image UUID. */
+	fd = open(in_image("/etc/legacy-system.block"), O_RDONLY, 0);
+	if (fd < 0) {
+		return 0;
+	}
+	n = read(fd, expected, sizeof(expected));
+	unsigned char extra;
+	int exact = n == sizeof(expected) && read(fd, &extra, 1) == 0;
+	close(fd);
+	if (!exact || memcmp(expected + 32, "NXSB", 4) != 0) {
+		return 0;
+	}
+	fd = open("/dev/rufs_darwin", O_RDONLY, 0);
+	if (fd < 0) {
+		return 0;
+	}
+	n = pread(fd, actual, sizeof(actual), 0);
+	close(fd);
+	if (n != sizeof(actual) || memcmp(expected, actual, sizeof(actual)) != 0 ||
+	    image_identity_file(in_image("/etc/legacy-system-id"), out, size) != 1 ||
+	    strlen(out) != 78 || strncmp(out, "legacy-sha256:", 14) != 0) {
+		return 0;
+	}
+	for (size_t i = 14; i < 78; i++) {
+		if (!((out[i] >= '0' && out[i] <= '9') || (out[i] >= 'a' && out[i] <= 'f'))) {
+			return 0;
+		}
+	}
+	printf("  LaunchServices legacy identity: %s (read-only container header verified)\n", out);
+	return 1;
+}
+
 /*
  * LaunchServices' database (com.apple.LaunchServices-*.csstore and the files beside it, in lsd's container's
  * Library/Caches) made again when the system image is another one than it was made under, as iOS makes it again after
@@ -1443,9 +1570,9 @@ launchservices_for_this_image(void)
 	off_t position = 0;
 	ssize_t n;
 	int fd;
-	const int have_now = first_line(IMAGE_ID, now, sizeof(now));
+	const int have_now = launchservices_image_identity(now, sizeof(now));
 
-	if (have_now && first_line(IMAGE_ID_KEPT, kept, sizeof(kept)) && strcmp(now, kept) == 0) {
+	if (have_now && image_identity_file(IMAGE_ID_KEPT, kept, sizeof(kept)) == 1 && strcmp(now, kept) == 0) {
 		printf("  LaunchServices' database kept: made under this system image\n");
 		return;
 	}
@@ -2436,6 +2563,32 @@ configure_vnodes(void)
 	}
 }
 
+/* stage0system has already switched to the installed system. Never bind the
+ * empty bootstrap /hakios over its helpers, or silently use an incomplete image.
+ * The existing RAM-helper path is unchanged unless explicitly selected.
+ */
+static int
+installed_system_helpers(void)
+{
+	const char *selected = boot_arg("system_helpers");
+	char marker[64];
+	struct stat st;
+	const char *dev;
+
+	if (selected == NULL || strcmp(selected, "1") != 0) return 0;
+	dev = boot_arg("root_apfs");
+	if (strcmp(base, "/hakios") != 0 || dev == NULL || strcmp(dev, "ufs_darwin") != 0 ||
+	    !first_line("/hakios/etc/system-helpers", marker, sizeof(marker)) ||
+	    strcmp(marker, "hakios-system-helpers-v1") != 0 ||
+	    lstat("/sbin/launchd.darwin", &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG) {
+		printf("init: system_helpers=1 but installed system contract is missing; halt\n");
+		reboot(0x08 /* RB_HALT */);
+		_exit(1);
+	}
+	printf("init: helpers on installed read-only /hakios; root already switched\n");
+	return 1;
+}
+
 int
 main(int argc, char **argv, char **envp)
 {
@@ -2462,14 +2615,18 @@ main(int argc, char **argv, char **envp)
 
 	printf("\n=== init: process %d, started as %s ===\n", getpid(), argc > 0 ? argv[0] : "?");
 	{
+		/* boot_arg uses one value buffer: do not retain dev across the
+		 * installed-helper selector's own boot_arg calls. */
+		int installed = installed_system_helpers();
 		const char *dev = boot_arg("root_apfs");
 
-		if (dev != NULL) {
+		if (!installed && dev != NULL) {
 			flash_root(dev);
 		}
 	}
 
 	show_system();
+	mount_launchd_job_cache();
 	mount_writable();
 	restore_var();
 	clock_floor();

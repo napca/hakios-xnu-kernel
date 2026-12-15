@@ -936,6 +936,8 @@ lx_start(void)
 	return (ret);
 }
 
+unsigned lx_backend_id(void) { return LX_BACKEND_ATH11K; }
+
 /* The thread that counts the ticks, and the memory the radio is shown: once. 0, or an errno. */
 int
 lx_prepare(void)

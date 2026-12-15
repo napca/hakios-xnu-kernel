@@ -77,7 +77,8 @@ enum {
 	kSurfaceMethodQueryTransactionList = 58,        /* in: surface, the list's address, its room, 2 more; out: 3 counts */
 };
 
-#define VALUE_HEADER    12      /* the header of a request about values, and of a copy's reply (see returnSeed) */
+/* Selected once before publishing the service; modern userspace remains the default. */
+static uint32_t gSurfaceValueHeader = 12;
 
 /* IOConnectTrap indices */
 enum {
@@ -495,7 +496,7 @@ MiniIOSurface::updateValuesState(void)
 		OSSerialize * s = OSSerialize::binaryWithCapacity(4096);
 		if (s != NULL) {
 			if (values->serialize(s)) {
-				size = s->getLength() + VALUE_HEADER;
+				size = s->getLength() + gSurfaceValueHeader;
 			}
 			s->release();
 		}
@@ -1282,6 +1283,11 @@ void
 MiniIOSurfaceStart(IOService * provider)
 {
 	IOCoreSurfaceRoot * root;
+	uint32_t legacyValues = 0;
+
+	PE_parse_boot_argn("iosurface_legacy_values", &legacyValues, sizeof(legacyValues));
+	gSurfaceValueHeader = legacyValues == 1 ? 8 : 12;
+	IOLog("MiniIOSurface: property ABI header %u bytes\n", gSurfaceValueHeader);
 
 	gSurfaceLock = IOLockAlloc();
 	gSurfaceKeptLock = IOLockAlloc();
@@ -2054,7 +2060,9 @@ IOSurfaceRootUserClient::methodCreatePort(IOExternalMethodArguments * args)
  * serialized array read 4 bytes early), a key lost its first 4 characters and a copy its first 4 bytes, so no value
  * reached another process or stayed in the one that set it (IOSurfaceSetValue, then IOSurfaceCopyValue in the same
  * process: nothing), and a copy of a surface's values ended in "IOCFUnserialize: syntax error" and a crash.
- * (VALUE_HEADER, at the top.)
+ * iosurface_legacy_values=1 selects the older 8-byte request AND reply layout
+ * before any surface is created. The default remains 12; keys themselves are
+ * not used to guess a layout. Shared valuesSize uses the same selected header.
  */
 static IOReturn
 returnSeed(IOExternalMethodArguments * args, uint32_t seed)
@@ -2075,11 +2083,11 @@ IOSurfaceRootUserClient::methodSetValue(IOExternalMethodArguments * args, const 
 	struct minisurf_client_ref * ref;
 	IOReturn ret = kIOReturnBadArgument;
 
-	if (inSize < VALUE_HEADER + 4) {
+	if (inSize < gSurfaceValueHeader + 4) {
 		return kIOReturnBadArgument;
 	}
 	memcpy(&sid, in, sizeof(sid));
-	obj = unserialize(in + VALUE_HEADER, inSize - VALUE_HEADER);
+	obj = unserialize(in + gSurfaceValueHeader, inSize - gSurfaceValueHeader);
 	array = OSDynamicCast(OSArray, obj);
 	if (array == NULL) {
 		OSSafeReleaseNULL(obj);
@@ -2149,7 +2157,7 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 	struct minisurf_client_ref * ref;
 	IOReturn ret = kIOReturnNotFound;
 
-	if (inSize < VALUE_HEADER + 1 || in[inSize - 1] != 0) {
+	if (inSize < gSurfaceValueHeader + 1 || in[inSize - 1] != 0) {
 		return kIOReturnBadArgument;
 	}
 	memcpy(&sid, in, sizeof(sid));
@@ -2157,7 +2165,7 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 	ref = findRef(sid, false);
 	if (ref != NULL && ref->surface->values != NULL) {
 		MiniIOSurface * s = ref->surface;
-		const char * key = (const char *) in + VALUE_HEADER;
+		const char * key = (const char *) in + gSurfaceValueHeader;
 
 		if (key[0] == 0) {
 			s->values->flushCollection();
@@ -2172,24 +2180,24 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 	return ret == kIOReturnSuccess ? returnSeed(args, seed) : ret;
 }
 
-/* The reply: 4 bytes unused, the seed, 4 bytes unused, then the serialized value (a dictionary when all were asked for). */
+/* The reply: unused word, seed, optional modern unused word, serialized value. */
 IOReturn
 IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const uint8_t * in, size_t inSize)
 {
-	uint32_t sid, header[VALUE_HEADER / 4] = { 0, 0, 0 };
+	uint32_t sid, header[3] = { 0, 0, 0 };
 	struct minisurf_client_ref * ref;
 	OSSerialize * s = NULL;
 	IOReturn ret = kIOReturnNotFound;
 	uint32_t length = 0, total;
 
-	if (inSize < VALUE_HEADER + 1 || in[inSize - 1] != 0) {
+	if (inSize < gSurfaceValueHeader + 1 || in[inSize - 1] != 0) {
 		return kIOReturnBadArgument;
 	}
 	memcpy(&sid, in, sizeof(sid));
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
 	if (ref != NULL && ref->surface->values != NULL) {
-		const char * key = (const char *) in + VALUE_HEADER;
+		const char * key = (const char *) in + gSurfaceValueHeader;
 		OSObject * value = key[0] ? ref->surface->values->getObject(key) : ref->surface->values;
 
 		header[1] = ref->surface->shared()->valuesSeed;
@@ -2205,7 +2213,7 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 	}
 	IOLockUnlock(gSurfaceLock);
 
-	total = (uint32_t) sizeof(header) + length;
+	total = gSurfaceValueHeader + length;
 	if (ret == kIOReturnSuccess) {
 		if (args->structureOutputDescriptor != NULL) {
 			IOMemoryDescriptor * out = args->structureOutputDescriptor;
@@ -2213,9 +2221,9 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 			if (out->getLength() < total) {
 				ret = kIOReturnNoSpace;
 			} else if ((ret = out->prepare()) == kIOReturnSuccess) {
-				out->writeBytes(0, header, sizeof(header));
+				out->writeBytes(0, header, gSurfaceValueHeader);
 				if (length != 0) {
-					out->writeBytes(sizeof(header), s->text(), length);
+					out->writeBytes(gSurfaceValueHeader, s->text(), length);
 				}
 				out->complete();
 				args->structureOutputDescriptorSize = total;
@@ -2223,9 +2231,9 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 		} else if (args->structureOutput == NULL || args->structureOutputSize < total) {
 			ret = kIOReturnNoSpace;
 		} else {
-			memcpy(args->structureOutput, header, sizeof(header));
+			memcpy(args->structureOutput, header, gSurfaceValueHeader);
 			if (length != 0) {
-				memcpy((uint8_t *) args->structureOutput + sizeof(header), s->text(), length);
+				memcpy((uint8_t *) args->structureOutput + gSurfaceValueHeader, s->text(), length);
 			}
 			args->structureOutputSize = total;
 		}

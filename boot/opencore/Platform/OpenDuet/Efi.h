@@ -39,6 +39,14 @@ typedef struct {
 #define EFI_PARTITION_INFO_GUID { 0x8cf2f62c, 0xbc9b, 0x4821, { 0x80, 0x8d, 0xec, 0x9e, 0xc4, 0x21, 0xa1, 0xa0 } }
 #define EFI_DTB_TABLE_GUID      { 0xb1b621d5, 0xf19c, 0x41a5, { 0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0 } }
 
+/* Software exclusivity only: this firmware has no USB controller client,
+ * including after loader return. This does not promise clocks, PHY or DMA idle. */
+#define EFI_HAKIOS_USB_IDLE_GUID { 0x8045963e, 0x10c5, 0x4a45, { 0x81, 0x22, 0x9c, 0x96, 0x22, 0x65, 0x55, 0x01 } }
+struct efi_hakios_usb_idle {
+	uint32_t version, size;
+	uint64_t flags;
+};
+
 typedef struct {
 	uint64_t signature;
 	uint32_t revision, header_size, crc32, reserved;

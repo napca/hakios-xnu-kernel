@@ -44,7 +44,7 @@
  *   backlight=0        off (default): nothing touched, no sysctls answer anything but "none"
  *   backlight=1        the profile's backend, read only: the DSI controller's version and state logged
  *   backlight=2        the profile's backend in use
- *   bl_backend=dcs|soft|none
+ *   bl_backend=dcs|wled|soft|none
  *   bl_dsi=ADDRESS     the DSI controller's registers (physical)
  *   bl_min= bl_max=    the panel's numbers for the lowest and the highest brightness
  *   bl_bytes=1|2       how many bytes the panel's 0x51 takes; bl_le=1: least significant first
@@ -66,6 +66,7 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/board/input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -78,8 +79,8 @@
 
 /* ---- what differs between devices ----------------------------------------------------------------- */
 
-enum bl_backend { BL_NONE, BL_DCS, BL_SOFT };
-static const char *const bl_backend_names[] = { "none", "dcs", "soft" };
+enum bl_backend { BL_NONE, BL_DCS, BL_SOFT, BL_WLED };
+static const char *const bl_backend_names[] = { "none", "dcs", "soft", "wled" };
 
 /*
  * What is used: the board's values (board/board.h: arch/arm64/boot/dts/NAME/board.dts backlight { }, and its SoC's
@@ -127,6 +128,7 @@ bl_choose(void)
 	} else {
 		profile.board = board->name;
 		profile.backend = board->backlight.type == HAKIOS_BACKLIGHT_DCS ? BL_DCS :
+		    board->backlight.type == HAKIOS_BACKLIGHT_WLED ? BL_WLED :
 		    board->backlight.type == HAKIOS_BACKLIGHT_SOFT ? BL_SOFT : BL_NONE;
 		profile.dsi = board->backlight.dsi;
 		profile.raw_min = board->backlight.raw_min;
@@ -146,7 +148,9 @@ bl_choose(void)
 	}
 	mode = mode > 2 ? 2 : mode;
 	if (PE_parse_boot_argn("bl_backend", backend, sizeof(backend))) {
-		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS : strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
+		profile.backend = strcmp(backend, "dcs") == 0 ? BL_DCS :
+		    strcmp(backend, "wled") == 0 ? BL_WLED :
+		    strcmp(backend, "soft") == 0 ? BL_SOFT : BL_NONE;
 	}
 	if (PE_parse_boot_argn("bl_dsi", &value, sizeof(value))) {
 		profile.dsi = value;
@@ -247,6 +251,178 @@ static vm_offset_t dsi, gcc, dispcc;
 #define HAKIOS_MMIO_SYNC
 #include "mmio.h"
 #include "time.h"
+#include "spmi.h"
+
+/* ---- backend wled: PMI8998 WLED sink (0x3d900) over SPMI ------------------------------------------- */
+
+#define WLED_SINK_PERIPH        0x3d9u
+#define WLED_SINK_REG_SYNC      0x47u
+#define WLED_SINK_REG_CABC(n)   ((uint8_t)(0x56u + 0x10u * (n)))
+#define WLED_SINK_REG_BRIGHT(n) ((uint8_t)(0x57u + 0x10u * (n)))
+#define WLED_SINK_STRINGS       4u
+#define WLED_RAW_MIN            12u
+#define WLED_RAW_MAX            4095u
+
+static vm_offset_t wled_write_base;
+static uint8_t wled_cabc[WLED_SINK_STRINGS];
+static uint16_t wled_restore[WLED_SINK_STRINGS];
+static bool wled_mixed;
+
+/* Under the SPMI lock. Try every changed string even after a bus error. */
+static const char *
+wled_restore_cabc(unsigned count)
+{
+	const char *problem = NULL;
+	for (unsigned s = 0; s < count; s++) {
+		if (wled_cabc[s] & 0x80u) {
+			const char *err = hakios_spmi_write(wled_write_base, WLED_SINK_REG_CABC(s), wled_cabc[s]);
+			if (err != NULL) problem = err;
+		}
+	}
+	return problem;
+}
+
+static const char *
+wled_write_locked(uint32_t raw, bool restore)
+{
+	const char *problem = NULL;
+
+	if (raw > WLED_RAW_MAX) {
+		raw = WLED_RAW_MAX;
+	}
+	for (uint32_t s = 0; s < WLED_SINK_STRINGS && problem == NULL; s++) {
+		uint8_t reg = WLED_SINK_REG_BRIGHT(s);
+		uint32_t value = restore ? wled_restore[s] : raw;
+		problem = hakios_spmi_write(wled_write_base, reg, (uint8_t)value);
+		if (problem == NULL) {
+			problem = hakios_spmi_write(wled_write_base, (uint8_t)(reg + 1), (uint8_t)(value >> 8));
+		}
+	}
+	if (problem == NULL) {
+		/* WLED4 latches brightness on the rising sync edge (Linux qcom-wled). */
+		problem = hakios_spmi_write(wled_write_base, WLED_SINK_REG_SYNC, 0x00u);
+	}
+	if (problem == NULL) {
+		problem = hakios_spmi_write(wled_write_base, WLED_SINK_REG_SYNC, 0x0fu);
+	}
+	return problem;
+}
+
+static bool
+wled_send(uint32_t raw)
+{
+	const char *problem;
+	hakios_spmi_lock();
+	if (wled_write_base == 0) {
+		hakios_spmi_unlock();
+		return false;
+	}
+	problem = wled_write_locked(raw, false);
+	hakios_spmi_unlock();
+	if (problem != NULL) {
+		say("backlight: wled: write %u failed (%s)\n", raw, problem);
+		broken = true;
+		return false;
+	}
+	wled_mixed = false;
+	{
+		static uint32_t wled_logged;
+		if (wled_logged < 24) {
+			wled_logged++;
+			say("backlight: wled: wrote %u\n", raw);
+		}
+	}
+	return true;
+}
+
+static void
+wled_stop(bool quiescing)
+{
+	const char *brightness = NULL, *cabc = NULL;
+	bool restored = false;
+
+	/* loader_return has stopped the other cores, possibly inside an SPMI
+	 * transaction. Only the startup rollback still has competing workers. */
+	if (!quiescing) hakios_spmi_lock();
+	if (wled_write_base != 0) {
+		/* Don't black out the loader if firmware started completely dark. */
+		for (unsigned s = 0; s < WLED_SINK_STRINGS; s++) {
+			if (wled_restore[s]) {
+				brightness = wled_write_locked(0, true);
+				restored = !brightness;
+				break;
+			}
+		}
+		cabc = wled_restore_cabc(WLED_SINK_STRINGS);
+		wled_write_base = 0;
+	}
+	if (!quiescing) hakios_spmi_unlock();
+	if (brightness || cabc) {
+		say("backlight: wled: restore failed (%s)\n", brightness ? brightness : cabc);
+	} else if (restored) {
+		say("backlight: wled: wrote %u (restored strings %u %u %u %u)\n", wled_restore[0],
+		    wled_restore[0], wled_restore[1], wled_restore[2], wled_restore[3]);
+	}
+}
+
+static bool
+wled_start(void)
+{
+	struct hakios_spmi arb;
+	const char *problem = NULL, *rollback = NULL;
+	vm_offset_t obs, base = 0;
+	bool ours;
+	int chan;
+
+	if (!hakios_spmi_map(&arb)) {
+		say("backlight: wled: no SPMI arbiter\n");
+		return false;
+	}
+	chan = hakios_spmi_find(&arb, WLED_SINK_PERIPH, &ours);
+	if (chan < 0 || (mode >= 2 && !ours)) {
+		say("backlight: wled: peripheral %#x absent or not owned\n", WLED_SINK_PERIPH);
+		return false;
+	}
+	if (mode >= 2 && (base = hakios_spmi_map_write(&arb, chan)) == 0) {
+		say("backlight: wled: cannot map write channel %d\n", chan);
+		return false;
+	}
+	obs = hakios_spmi_observer(&arb, chan);
+	hakios_spmi_lock();
+	/* Snapshot all four strings before disabling content-adaptive brightness. */
+	for (unsigned s = 0; s < WLED_SINK_STRINGS; s++) {
+		uint8_t bytes[3]; /* CABC followed by BRIGHT low and high */
+		problem = hakios_spmi_read(obs, WLED_SINK_REG_CABC(s), bytes, sizeof(bytes));
+		if (problem != NULL) break;
+		wled_cabc[s] = bytes[0];
+		wled_restore[s] = bytes[1] | ((bytes[2] & 0x0fu) << 8);
+		wled_mixed |= wled_restore[s] != wled_restore[0];
+	}
+	if (!problem && base) {
+		wled_write_base = base;
+		for (uint32_t s = 0; s < WLED_SINK_STRINGS; s++) {
+			if (!(wled_cabc[s] & 0x80u)) continue;
+			problem = hakios_spmi_write(base, WLED_SINK_REG_CABC(s), wled_cabc[s] & 0x7fu);
+			if (problem != NULL) {
+				rollback = wled_restore_cabc(s + 1);
+				wled_write_base = 0;
+				break;
+			}
+		}
+	}
+	hakios_spmi_unlock();
+	if (problem != NULL) {
+		say("backlight: wled: setup failed (%s)%s\n", problem, rollback ? "; CABC restore failed" : "");
+		return false;
+	}
+	say("backlight: wled: channel %d (%#x), initial brightness %u (owner %u)\n", chan, WLED_SINK_PERIPH,
+	    wled_restore[0], hakios_spmi_channel_owner(&arb, chan));
+	if (mode < 2) return false;
+	shown_raw = wled_restore[0];
+	profile.raw_min = WLED_RAW_MIN;
+	profile.raw_max = WLED_RAW_MAX;
+	return true;
+}
 
 /*
  * May the DSI controller's registers be touched now? The display block powered, the bus clock of its
@@ -475,6 +651,18 @@ apply(uint32_t level)
 		shown_raw = raw;
 		break;
 	}
+	case BL_WLED: {
+		uint32_t raw = bl_level_to_raw(level, profile.raw_min, profile.raw_max);
+
+		if (!wled_mixed && raw == shown_raw) {
+			break;
+		}
+		if (broken || !wled_send(raw)) {
+			return false;
+		}
+		shown_raw = raw;
+		break;
+	}
 	case BL_SOFT: {
 		uint32_t dim = bl_level_to_dim(level, soft_floor);
 
@@ -507,6 +695,15 @@ apply_dark(void)
 			break;
 		}
 		if (broken || !dcs_send(0)) {
+			return false;
+		}
+		shown_raw = 0;
+		break;
+	case BL_WLED:
+		if (!wled_mixed && shown_raw == 0) {
+			break;
+		}
+		if (broken || !wled_send(0)) {
 			return false;
 		}
 		shown_raw = 0;
@@ -684,6 +881,13 @@ sysctl_level SYSCTL_HANDLER_ARGS
 		ambient_mlx = value;
 		ambient_source = "virtual";
 	}
+	{
+		static uint32_t sysctl_logged;
+		if (sysctl_logged < 24) {
+			sysctl_logged++;
+			say("backlight: sysctl level=%u auto=%u power=%u\n", user_level, automatic, power);
+		}
+	}
 	bl_poke();
 	return 0;
 }
@@ -715,7 +919,7 @@ sysctl_names SYSCTL_HANDLER_ARGS
 }
 
 SYSCTL_PROC(_hw_backlight, OID_AUTO, backend, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_names, "A",
-    "dcs, soft or none");
+	    "dcs, wled, soft or none");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, als, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_names, "A",
     "where the light readings come from");
 
@@ -748,12 +952,22 @@ hakios_backlight_init(void)
 		    profile.raw_max, profile.bytes, profile.bytes == 1 ? "" : "s", profile.bytes == 2 ?
 		    (profile.little_endian ? " LSB first" : " MSB first") : "", profile.video_mode ? "video" : "command");
 	}
+	if (profile.backend == BL_WLED) {
+		if (!wled_start()) {
+			profile.backend = BL_NONE;
+			return;
+		}
+	}
 	if (profile.backend == BL_NONE) {
 		return;
 	}
 	if (kernel_thread_start(bl_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "backlight");
 		thread_deallocate(thread);
+	} else if (profile.backend == BL_WLED) {
+		wled_stop(false);
+		profile.backend = BL_NONE;
+		say("backlight: wled: cannot start backlight thread\n");
 	}
 }
 
@@ -765,6 +979,10 @@ hakios_backlight_init(void)
 void
 hakios_backlight_quiesce(void)
 {
+	if (profile.backend == BL_WLED) {
+		wled_stop(true);
+		return;
+	}
 	if (profile.backend != BL_DCS || profile.raw_restore == 0) {
 		return;
 	}

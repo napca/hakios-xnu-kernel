@@ -25,6 +25,39 @@ class ImageError(ValueError):
     pass
 
 
+def validate_identity(blob: bytes) -> None:
+    """Require the compact loader format, not a raw Apple device tree.
+
+    Keep the loader's size/count/bounds checks at the packaging boundary. This
+    validates structure only: it does not establish provenance or board suitability.
+    """
+    if not 72 <= len(blob) <= 0x8000:
+        raise ImageError('identity: expected a compact IDNT blob (72..32768 bytes); use mkidentity.py --blob')
+    magic, version, size = struct.unpack_from('<4sII', blob)
+    if (magic, version, size) != (b'IDNT', 1, len(blob)):
+        raise ImageError('identity: invalid IDNT header; a raw DeviceTree is not a loader identity')
+
+    def terminated(name):
+        return b'\0' in name and name[0] != 0
+
+    if not terminated(blob[12:44]):
+        raise ImageError('identity: missing or unterminated platform')
+    width, height, scale, *counts = struct.unpack_from('<7I', blob, 44)
+    if not width or not height or not 1 <= scale <= 4 or any(not 1 <= n <= 128 for n in counts):
+        raise ImageError('identity: invalid screen or section counts')
+    at = 72
+    for count in counts:
+        for _ in range(count):
+            if at + 36 > size or not terminated(blob[at:at + 32]):
+                raise ImageError('identity: truncated property or unterminated name')
+            length = struct.unpack_from('<I', blob, at + 32)[0]
+            at += 36 + ((length + 3) & ~3)
+            if at > size:
+                raise ImageError('identity: property exceeds blob')
+    if at != size:
+        raise ImageError('identity: trailing bytes')
+
+
 # --- payload ---------------------------------------------------------------------------------
 def payload(entries, cmdline: str = '', usb: bool = False) -> bytes:
     """entries: (name, bytes) in order: loader.efi, kernel, ramdisk, identity..."""
