@@ -62,6 +62,7 @@ uint64_t mi8_audio_play_teardown_end(void);
  * caller serializes run/finish and the SMMU lifetime with other claimants. */
 bool mi8_audio_play_needs_finish(void);
 bool mi8_audio_finish_play(bool pas_shutdown);
+void mi8_audio_set_tas_power_claim(bool claim);
 bool mi8_audio_run_play(const struct mi8_glink_cfg *, bool (*)(void *), void *, const struct mi8_audio_pin_ops *, const struct mi8_pcm_ops *, uint64_t, unsigned step, bool (*fatal)(void *));
 bool mi8_audio_run_afe(const struct mi8_glink_cfg *, bool (*)(void *), void *, const struct mi8_audio_pin_ops *);
 /* Synchronous and bounded; caller owns DSP boot/shutdown. cfg callbacks must

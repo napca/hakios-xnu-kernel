@@ -36,6 +36,7 @@
 #include "cache.h"
 #include "board.h"
 #include "peripheral.h"
+#include "mi8_lx.h"
 
 #define say hakios_wifi_say
 
@@ -92,6 +93,32 @@ lx_reserve_radio_pool(void)
     say("lx: reserved a %u MiB radio pool before userland; not mapped to the radio yet\n", board->wifi.early_pool_mb);
 }
 
+/* Which radio backend the linked object and this board describe together.
+ * Anything short of that pairing is NONE: unknown or mixed boards never reach
+ * another radio's callbacks. */
+static unsigned
+lx_radio_route(void)
+{
+	const struct hakios_board *board = hakios_board();
+	unsigned backend = lx_backend_id();
+
+	if (board == NULL || board->wifi.radio_model != 0)
+		return LX_BACKEND_NONE;
+	if (backend == LX_BACKEND_ATH10K) {
+		if ((board->features & HAKIOS_HAS_WIFI_WCN6750) || board->wifi_snoc.present != 1 ||
+		    board->wifi_snoc.model != HAKIOS_SNOC_WCN3990 || !hakios_wifi_snoc_described(board))
+			return LX_BACKEND_NONE;
+		return LX_BACKEND_ATH10K;
+	}
+	if (backend == LX_BACKEND_ATH11K) {
+		if (board->wifi_snoc.present || board->wifi_snoc.model != HAKIOS_SNOC_NONE ||
+		    !(board->features & HAKIOS_HAS_WIFI_WCN6750))
+			return LX_BACKEND_NONE;
+		return LX_BACKEND_ATH11K;
+	}
+	return LX_BACKEND_NONE;
+}
+
 /*
  * In one physical piece, so that it can be mapped a second time without this processor's cache
  * in between (as board/adreno.c does with what it shares with the GPU); the first, cached
@@ -104,12 +131,13 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 	uint64_t physical;
 	unsigned long long device_address = 0;
 	unsigned owner;
+	unsigned route = lx_radio_route();
 	bool early = false;
 
 	/* Reject invalid requests before consuming the early pool or allocating.
 	 * Page rounding must not wrap a large request into a small DMA buffer. */
 	unsigned long rounded = round_page(size);
-	if (address == NULL || size == 0 || rounded < size) {
+	if (address == NULL || size == 0 || rounded < size || route == LX_BACKEND_NONE) {
 		return NULL;
 	}
 	size = rounded;
@@ -156,7 +184,23 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 	 * happened. Publish ownership before the callback, and quarantine on any
 	 * refusal instead of unmapping/freeing potentially device-visible memory. */
 	lx_dma_owner[owner].uncertain = true;
-	if (!hakios_wifi_radio_map(physical, size, &device_address)) {
+	if (route == LX_BACKEND_ATH10K) {
+		if (physical == 0 || physical != trunc_page(physical) || size > ~0ull - physical) {
+			lx_dma_owner[owner].address = 0;
+			lx_dma_failed = true;
+			say("lx: invalid WCN3990 DMA physical range; backing memory retained, further allocation refused\n");
+			lck_mtx_unlock(&lx_dma_lock);
+			return NULL;
+		}
+		if (!mi8_wsmmu_map(physical, size)) {
+			lx_dma_owner[owner].address = 0;
+			lx_dma_failed = true;
+			say("lx: WCN3990 WSMMU identity mapping refused; %lu bytes retained pending confirmed detach\n", size);
+			lck_mtx_unlock(&lx_dma_lock);
+			return NULL;
+		}
+		device_address = physical;
+	} else if (!hakios_wifi_radio_map(physical, size, &device_address)) {
 		lx_dma_owner[owner].address = device_address;
 		lx_dma_failed = true;
 		say("lx: DMA mapping refused; %lu bytes retained pending confirmed detach\n", size);
@@ -208,6 +252,71 @@ lx_register_route(uint64_t physical, unsigned long size, struct hakios_memory_ra
 	return backend;
 }
 
+/* The SNOC window has an explicit owner so that a mapping can never be made
+ * just because an address happened to fall inside the descriptor. Mapping is
+ * never unmapped (no unmap API); release therefore refuses after any mapping
+ * and the caller must stop and drain every device user first. */
+static struct {
+	const struct hakios_board *board;
+	uint64_t base, size;
+	bool claimed, mapped;
+} lx_snoc_mmio;
+static LCK_MTX_DECLARE(lx_snoc_lock, &lx_lock_group);
+
+bool
+lx_snoc_mmio_claim(const struct hakios_board *board)
+{
+	bool same;
+
+	if (board == NULL || lx_backend_id() != LX_BACKEND_ATH10K || board->wifi.radio_model != 0 ||
+	    (board->features & HAKIOS_HAS_WIFI_WCN6750) || board->wifi_snoc.present != 1 ||
+	    board->wifi_snoc.model != HAKIOS_SNOC_WCN3990 || !hakios_wifi_snoc_described(board))
+		return false;
+	lck_mtx_lock(&lx_snoc_lock);
+	if (lx_snoc_mmio.claimed) {
+		same = lx_snoc_mmio.board == board && lx_snoc_mmio.base == board->wifi_snoc.mmio_base &&
+		    lx_snoc_mmio.size == board->wifi_snoc.mmio_size;
+		lck_mtx_unlock(&lx_snoc_lock);
+		return same;
+	}
+	lx_snoc_mmio.board = board;
+	lx_snoc_mmio.base = board->wifi_snoc.mmio_base;
+	lx_snoc_mmio.size = board->wifi_snoc.mmio_size;
+	lx_snoc_mmio.claimed = true;
+	lx_snoc_mmio.mapped = false;
+	lck_mtx_unlock(&lx_snoc_lock);
+	return true;
+}
+
+bool
+lx_snoc_mmio_release(const struct hakios_board *board)
+{
+	lck_mtx_lock(&lx_snoc_lock);
+	if (!lx_snoc_mmio.claimed || lx_snoc_mmio.board != board || lx_snoc_mmio.mapped) {
+		lck_mtx_unlock(&lx_snoc_lock);
+		return false;
+	}
+	lx_snoc_mmio.board = NULL;
+	lx_snoc_mmio.base = 0;
+	lx_snoc_mmio.size = 0;
+	lx_snoc_mmio.claimed = false;
+	lx_snoc_mmio.mapped = false;
+	lck_mtx_unlock(&lx_snoc_lock);
+	return true;
+}
+
+int
+lx_os_snoc_mmio_claim(void)
+{
+	return lx_snoc_mmio_claim(hakios_board()) ? 1 : 0;
+}
+
+int
+lx_os_snoc_mmio_release(void)
+{
+	return lx_snoc_mmio_release(hakios_board()) ? 1 : 0;
+}
+
 void *
 lx_os_map_registers(unsigned long long physical, unsigned long size)
 {
@@ -217,10 +326,26 @@ lx_os_map_registers(unsigned long long physical, unsigned long size)
 		say("lx: %#lx bytes at %#llx are not where the radio's registers can be: not mapped\n", size, physical);
 		return NULL;
 	}
-	/* No WCN3990 MMIO ownership or shutdown contract yet. */
-	if (route != LX_BACKEND_ATH11K) {
-		say("lx: WCN3990 register window identified; SNOC MMIO disabled\n");
-		return NULL;
+	if (route == LX_BACKEND_ATH10K) {
+		const struct hakios_board *board = hakios_board();
+		vm_offset_t mapped;
+
+		lck_mtx_lock(&lx_snoc_lock);
+		if (board == NULL || !lx_snoc_mmio.claimed || lx_snoc_mmio.board != board ||
+		    board->wifi_snoc.mmio_base != lx_snoc_mmio.base || board->wifi_snoc.mmio_size != lx_snoc_mmio.size ||
+		    span.base != lx_snoc_mmio.base || span.size != lx_snoc_mmio.size) {
+			lck_mtx_unlock(&lx_snoc_lock);
+			say("lx: WCN3990 SNOC MMIO has no owner; not mapped\n");
+			return NULL;
+		}
+		mapped = ml_io_map_unmappable(span.base, span.size, VM_WIMG_IO);
+		if (mapped == 0) {
+			lck_mtx_unlock(&lx_snoc_lock);
+			return NULL;
+		}
+		lx_snoc_mmio.mapped = true;
+		lck_mtx_unlock(&lx_snoc_lock);
+		return (void *)(mapped + (physical - span.base));
 	}
 	vm_offset_t mapped = ml_io_map_unmappable(span.base, span.size, VM_WIMG_IO);
 	return mapped == 0 ? NULL : (void *)(mapped + (physical - span.base));
@@ -375,9 +500,17 @@ lx_os_snoc_description(struct lx_snoc_description *out)
 int
 lx_os_firmware(const char *name, const void **data, unsigned long *size)
 {
+	unsigned route = lx_radio_route();
 	uint64_t length = 0;
-	const uint8_t *file = hakios_wifi_driver_file(name, &length);
+	const uint8_t *file;
 
+	if (route == LX_BACKEND_NONE) {
+		return ENXIO;
+	}
+	if (route == LX_BACKEND_ATH10K) {
+		return mi8_lx_firmware(name, data, size);
+	}
+	file = hakios_wifi_driver_file(name, &length);
 	if (file == NULL) {
 		return ENOENT;
 	}
@@ -389,7 +522,15 @@ lx_os_firmware(const char *name, const void **data, unsigned long *size)
 int
 lx_os_rproc_boot(void)
 {
-	return hakios_wifi_dsp_is_up() ? 0 : ENXIO;
+	unsigned route = lx_radio_route();
+
+	if (route == LX_BACKEND_ATH10K) {
+		return mi8_lx_fw_ready() ? 0 : ENXIO;
+	}
+	if (route == LX_BACKEND_ATH11K) {
+		return hakios_wifi_dsp_is_up() ? 0 : ENXIO;
+	}
+	return ENXIO;
 }
 
 int
@@ -623,7 +764,24 @@ int
 lx_os_irq_msi(unsigned long long *address, unsigned *data)
 {
 	uint32_t first = 0;
+	unsigned route = lx_radio_route();
 
+	if (route == LX_BACKEND_ATH10K) {
+		if (!mi8_lx_irq_lines(&first) || first == 0) {
+			return 0;
+		}
+		if (address != NULL) {
+			*address = 0;
+		}
+		if (data != NULL) {
+			*data = 0;
+		}
+		lx_irq_first = first;
+		return 1;
+	}
+	if (route != LX_BACKEND_ATH11K) {
+		return 0;
+	}
 	if (!hakios_wifi_radio_msi(address, data, &first)) {
 		return 0;
 	}
@@ -635,8 +793,32 @@ int
 lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 {
 	kern_return_t kr;
+	unsigned route;
 
-	if (vector >= LX_VECTORS || lx_irq_first == 0 || function == NULL) {
+	if (vector >= LX_VECTORS || function == NULL) {
+		return EINVAL;
+	}
+	route = lx_radio_route();
+	if (route == LX_BACKEND_NONE) {
+		return EINVAL;
+	}
+	if (route == LX_BACKEND_ATH10K) {
+		const struct hakios_board *board = hakios_board();
+		uint32_t first = lx_irq_first;
+
+		if (board == NULL || vector >= HAKIOS_SNOC_CE_IRQS || !hakios_wifi_snoc_described(board)) {
+			return EINVAL;
+		}
+		if (first == 0) {
+			if (!mi8_lx_irq_lines(&first) || first == 0) {
+				return EINVAL;
+			}
+			lx_irq_first = first;
+		}
+		if (board->wifi_snoc.ce_intids[vector] != first + vector) {
+			return EINVAL;
+		}
+	} else if (lx_irq_first == 0) {
 		return EINVAL;
 	}
 	lck_mtx_lock(&lx_irq_lock);

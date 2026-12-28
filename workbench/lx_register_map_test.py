@@ -27,6 +27,10 @@ static const struct hakios_board *selected = &board;
 static uint64_t mapped_page, mapped_size;
 static unsigned backend, legacy_checks, maps, cases;
 static bool fail;
+static int snoc_locked;
+#define LCK_MTX_DECLARE(n,g) int n
+static void lck_mtx_lock(int *p) { (void)p; assert(!snoc_locked); snoc_locked = 1; }
+static void lck_mtx_unlock(int *p) { (void)p; assert(snoc_locked); snoc_locked = 0; }
 const struct hakios_board *hakios_board(void) { return selected; }
 unsigned lx_backend_id(void) { return backend; }
 bool hakios_board_has(uint32_t feature) {
@@ -109,6 +113,44 @@ int main(void) {
  assert(lx_os_map_registers(window+window_size-1,1)==(void *)0x100fff);
  assert(mapped_size==4096); cases++;
  fail=true; assert(!lx_os_map_registers(window,1) && maps==4); cases++;
+
+ /* SNOC MMIO ownership: explicit claim required, exact window only, release
+  * succeeds before mapping and refuses after any mapping. */
+ {
+  struct hakios_board other;
+  unsigned before;
+  board=passive_snoc_board; backend=LX_BACKEND_ATH10K; selected=&board; fail=false;
+  before=maps;
+  assert(!lx_os_map_registers(snoc,length) && maps==before && !snoc_locked); cases++;
+  assert(!lx_snoc_mmio_release(&board) && !snoc_locked); cases++;
+  assert(!lx_snoc_mmio_claim(NULL) && !snoc_locked); cases++;
+  backend=LX_BACKEND_NONE; assert(!lx_snoc_mmio_claim(&board)); cases++;
+  backend=LX_BACKEND_ATH11K; assert(!lx_snoc_mmio_claim(&board)); cases++;
+  backend=99; assert(!lx_snoc_mmio_claim(&board)); cases++;
+  backend=LX_BACKEND_ATH10K;
+  board.wifi.radio_model=1; assert(!lx_snoc_mmio_claim(&board)); cases++;
+  board=passive_snoc_board; board.features=HAKIOS_HAS_WIFI_WCN6750;
+  assert(!lx_snoc_mmio_claim(&board)); cases++;
+  board=passive_snoc_board; board.wifi_snoc.present=0;
+  assert(!lx_snoc_mmio_claim(&board) && maps==before); cases++;
+  board=passive_snoc_board;
+  assert(lx_snoc_mmio_claim(&board) && !snoc_locked); cases++;
+  assert(lx_snoc_mmio_claim(&board)); cases++;
+  other=passive_snoc_board;
+  assert(!lx_snoc_mmio_claim(&other)); cases++;
+  assert(!lx_snoc_mmio_release(&other)); cases++;
+  assert(lx_snoc_mmio_release(&board) && !snoc_locked); cases++;
+  assert(!lx_snoc_mmio_release(&board)); cases++;
+  assert(lx_snoc_mmio_claim(&board)); cases++;
+  assert(!lx_os_map_registers(snoc,4096) && maps==before);
+  assert(!lx_os_map_registers(snoc+4096,length-4096) && maps==before); cases++;
+  assert(lx_os_map_registers(snoc,length)==(void *)0x100000);
+  assert(maps==before+1 && mapped_page==snoc && mapped_size==length && !snoc_locked); cases++;
+  assert(!lx_snoc_mmio_release(&board) && !snoc_locked); cases++;
+  assert(lx_snoc_mmio_claim(&board)); cases++;
+  assert(!lx_snoc_mmio_release(&other)); cases++;
+  assert(!lx_os_map_registers(snoc,4096) && maps==before+1); cases++;
+ }
  printf("LX register mapping: %u scenarios PASS\n",cases);
 }
 '''

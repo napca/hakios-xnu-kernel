@@ -388,6 +388,65 @@ wled_partial_start(void)
 	CHECK(sink.reg[0x56] == 0x85 && sink.reg[0x66] == 0x84, "CABC changes rolled back");
 }
 
+/* every string live at full scale, but for the one string that is not: the ceiling comes down with it */
+static void
+wled_ceiling_from_the_last_owner(void)
+{
+	wled_phone();
+	spmi_channel(7, &sink, spmi.ee);
+	for (unsigned i = 0; i < 4; i++) {
+		sink.reg[0x56 + 16*i] = 0x80;   /* CABC on: the restore path has a brightness to put back */
+		sink.reg[0x57 + 16*i] = 255;
+		sink.reg[0x58 + 16*i] = 7;
+		sink.reg[0x52 + 16*i] = 15;     /* full scale ... */
+	}
+	sink.reg[0x46] = 0xf0;                  /* ... with all four strings left on ... */
+	sink.reg[0x52] = 3;                     /* ... the first of them at a quarter of it */
+	hakios_backlight_init();
+	CHECK(!strcmp(get_string("backend"), "wled"), "backend: %s", get_string("backend"));
+	CHECK(logged("current limit left at sink 0xf0, strings 3 15 15 15 of 15"), "the limit was logged: %s", log_text);
+	/*
+	 * The 4095 the range would otherwise end at, times 4/16: the same duty at a quarter of the current is a
+	 * quarter of the light, so the top of the range is where that duty finally is the brightest the panel goes.
+	 */
+	set("level", 1000);
+	WAIT_FOR(get("raw") == 1023, 1000);
+	CHECK(get("raw") == 1023, "full slider on a quarter-scale string: %u", get("raw"));
+	CHECK(spmi_get(&sink, 0x46) == 0xf0 && spmi_get(&sink, 0x52) == 3, "the limit was read, never written");
+	hakios_backlight_quiesce();
+}
+
+/* the next string's limit is not answered: half a picture of the limit is none, so the whole range stays */
+static void
+lose_next_read_at_the_limit(struct spmi_peripheral *p, uint8_t reg)
+{
+	if (reg == 0x52 && spmi.drop_reads == 0) {
+		spmi.drop_reads = 1;
+	}
+}
+
+static void
+wled_limit_unreadable(void)
+{
+	wled_phone();
+	spmi_channel(7, &sink, spmi.ee);
+	for (unsigned i = 0; i < 4; i++) {
+		sink.reg[0x56 + 16*i] = 0x80;
+		sink.reg[0x57 + 16*i] = 255;
+		sink.reg[0x58 + 16*i] = 7;
+		sink.reg[0x52 + 16*i] = 15;
+	}
+	sink.reg[0x46] = 0xf0;
+	sink.looked_at = lose_next_read_at_the_limit;
+	hakios_backlight_init();
+	CHECK(!strcmp(get_string("backend"), "wled"), "backend: %s", get_string("backend"));
+	CHECK(logged("current limit not readable; the full brightness range is assumed"), "said so: %s", log_text);
+	set("level", 1000);
+	WAIT_FOR(get("raw") == 4095, 1000);
+	CHECK(get("raw") == 4095, "the whole range kept: %u", get("raw"));
+	hakios_backlight_quiesce();
+}
+
 static void
 command_panel(void)
 {
@@ -1046,6 +1105,8 @@ main(int argc, char **argv)
 		{ "automatic_from_boot_arg", automatic_from_boot_arg }, { "soft_quiesce", soft_quiesce },
 		{ "wled_look_only", wled_look_only }, { "wled_foreign", wled_foreign },
 		{ "wled_lifecycle", wled_lifecycle }, { "wled_partial_start", wled_partial_start },
+		{ "wled_ceiling_from_the_last_owner", wled_ceiling_from_the_last_owner },
+		{ "wled_limit_unreadable", wled_limit_unreadable },
 	};
 
 	if (argc < 2) {

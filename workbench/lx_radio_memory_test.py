@@ -9,6 +9,7 @@ root = Path(__file__).resolve().parents[1]
 source = Path(os.environ.get('LX_SOURCE', root / 'drivers/board/lx.c')).read_text()
 body = source[source.index('void *\nlx_os_radio_memory('):source.index('/*\n * The driver maps')]
 owners = source[source.index('#define LX_DMA_OWNERS'):source.index('static void\nlx_reserve_radio_pool')]
+route = source[source.index('static unsigned\nlx_radio_route'):source.index('void *\nlx_os_radio_memory(')]
 harness = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -16,8 +17,13 @@ harness = r'''
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
+#include "include/board/lx.h"
+#include "workbench/peripheral_fixture.h"
 typedef uintptr_t vm_offset_t;
 #define round_page(n) (((n) + 4095UL) & ~4095UL)
+#define trunc_page(n) ((n) & ~4095UL)
+#define VM_WIMG_IO 2
+bool mi8_wsmmu_map(uint64_t physical, uint64_t size);
 #define KMA_KOBJECT 1
 #define KMA_ZERO 2
 #define KMA_DATA 4
@@ -33,6 +39,15 @@ static bool alloc_fail, map_fail, radio_fail;
 static unsigned bad_address;
 static unsigned long requested;
 static unsigned locked;
+static struct hakios_board board;
+static const struct hakios_board *selected = &board;
+static unsigned backend = LX_BACKEND_ATH11K;
+static unsigned wsmmu_maps;
+static bool wsmmu_fail;
+static uint64_t wsmmu_physical, wsmmu_size;
+static uint64_t fake_physical = 0x80000000ULL;
+const struct hakios_board *hakios_board(void) { return selected; }
+unsigned lx_backend_id(void) { return backend; }
 #define LCK_MTX_DECLARE(n,g) int n
 static void lck_mtx_lock(int *p) { (void)p;assert(!locked);locked=1; }
 static void lck_mtx_unlock(int *p) { (void)p;assert(locked);locked=0; }
@@ -44,19 +59,25 @@ static int kmem_alloc_contig(void *map, vm_offset_t *out, unsigned long size,
  if(alloc_fail) return 1;
  *out=(uintptr_t)memory; return KERN_SUCCESS;
 }
-static uint64_t kvtophys(vm_offset_t p) { assert(p==(uintptr_t)memory); return 0x80000000; }
+static uint64_t kvtophys(vm_offset_t p) { assert(p==(uintptr_t)memory); return fake_physical; }
 static void hakios_cache_flush(vm_offset_t begin, vm_offset_t end) {
  assert(begin==(uintptr_t)memory && end>begin && end-begin<=sizeof(memory)); flushes++;
 }
 static vm_offset_t ml_io_map_unmappable(uint64_t physical, unsigned long size, int mode) {
- assert(physical==0x80000000 && size<=sizeof(memory) && mode==VM_WIMG_WCOMB); maps++;
+ assert(physical==fake_physical && size<=sizeof(memory) && mode==VM_WIMG_WCOMB); maps++;
  return map_fail?0:(uintptr_t)memory;
 }
 static bool hakios_wifi_radio_map(uint64_t physical, unsigned long size, unsigned long long *out) {
- assert(physical==0x80000000 && size<=sizeof(memory)); radio_maps++;
+ assert(physical==fake_physical && size<=sizeof(memory)); radio_maps++;
  assert(locked && lx_dma_owner[0].cached==(uintptr_t)memory && lx_dma_owner[0].uncertain);
  if(radio_fail) { *out=0xdead;return false; }
  *out=bad_address==1?0:bad_address==2?UINT64_MAX-4095:physical; return true;
+}
+bool mi8_wsmmu_map(uint64_t physical, uint64_t size) {
+ wsmmu_maps++; wsmmu_physical=physical; wsmmu_size=size;
+ assert(physical==fake_physical && size<=sizeof(memory) && locked);
+ assert(lx_dma_owner[0].cached==(uintptr_t)memory && lx_dma_owner[0].uncertain);
+ return !wsmmu_fail;
 }
 static void kmem_free(void *map, vm_offset_t p, unsigned long size) {
  (void)map; assert(p==(uintptr_t)memory && size<=sizeof(memory)); frees++;
@@ -70,6 +91,8 @@ static void reset(bool early) {
  lx_early_pool=early?(uintptr_t)memory:0; lx_early_pool_bytes=early?sizeof(memory):0;
  allocs=frees=maps=unmaps=radio_maps=flushes=0;
  alloc_fail=map_fail=radio_fail=false; requested=0;
+ selected=&board; backend=LX_BACKEND_ATH11K; board=(struct hakios_board){.features=HAKIOS_HAS_WIFI_WCN6750};
+ wsmmu_maps=0; wsmmu_fail=false; wsmmu_physical=wsmmu_size=0; fake_physical=0x80000000ULL;
 }
 int main(void) {
  for(unsigned early=0;early<2;early++) {
@@ -126,18 +149,53 @@ int main(void) {
    assert(lx_dma_failed && lx_dma_owner[0].uncertain && lx_dma_owner[0].allocation_bytes==8192);
    assert(!lx_os_radio_memory(4096,&address) && allocs==1 && radio_maps==1);cases++;
   }
+  /* WCN3990: identity WSMMU mapping, refusal quarantine and route-deny. */
+  reset(false); board=passive_snoc_board; backend=LX_BACKEND_ATH10K; address=0x1234;
+  assert(lx_os_radio_memory(4096,&address)==memory);
+  assert(address==0x80000000ULL && wsmmu_maps==1 && wsmmu_physical==0x80000000ULL && wsmmu_size==4096);
+  assert(!radio_maps && !unmaps && lx_dma_owner[0].address==address && !lx_dma_owner[0].uncertain);
+  assert(allocs==1 && maps==1 && flushes==1 && !frees && !lx_dma_failed); cases++;
+  for(unsigned i=0;i<4096;i++) assert(memory[i]==0);
+  reset(false); board=passive_snoc_board; backend=LX_BACKEND_ATH10K; wsmmu_fail=true;
+  address=0x1234; assert(!lx_os_radio_memory(4096,&address));
+  assert(address==0x1234 && wsmmu_maps==1 && maps==1 && flushes==1 && !radio_maps);
+  assert(!frees && !unmaps && lx_dma_failed && lx_dma_owner[0].uncertain);
+  assert(lx_dma_owner[0].cached==(uintptr_t)memory && lx_dma_owner[0].address==0);
+  wsmmu_fail=false; assert(!lx_os_radio_memory(4096,&address) && allocs==1 && wsmmu_maps==1); cases++;
+  /* Invalid physical ranges quarantine before any WSMMU request. */
+  for(unsigned bad=0;bad<2;bad++) {
+   reset(true); board=passive_snoc_board; backend=LX_BACKEND_ATH10K; address=0x1234;
+   fake_physical=bad==0?0x80000001ULL:UINT64_MAX-4095ULL;
+   assert(!lx_os_radio_memory(4096,&address));
+   assert(address==0x1234 && wsmmu_maps==0 && lx_dma_failed && lx_dma_owner[0].uncertain);
+   assert(!unmaps && !frees && !radio_maps); cases++;
+  }
+  /* Route-denied requests touch no memory, mapper or pool. */
+  for(unsigned bad=0;bad<6;bad++) {
+   reset(true); address=0x1234; vm_offset_t pool=lx_early_pool;
+   if(bad==0) backend=LX_BACKEND_NONE;
+   else if(bad==1) backend=LX_BACKEND_ATH10K;
+   else if(bad==2) { board=passive_snoc_board; backend=LX_BACKEND_ATH11K; }
+   else if(bad==3) selected=NULL;
+   else if(bad==4) { board=passive_snoc_board; board.wifi.radio_model=1; backend=LX_BACKEND_ATH10K; }
+   else { board=passive_snoc_board; board.features=HAKIOS_HAS_WIFI_WCN6750; backend=LX_BACKEND_ATH10K; }
+   assert(!lx_os_radio_memory(4096,&address));
+   assert(address==0x1234 && lx_early_pool==pool && !allocs && !frees && !maps && !unmaps &&
+    !radio_maps && !wsmmu_maps && !flushes && !lx_dma_failed); cases++;
+  }
  printf("LX radio allocation: %u scenarios PASS\n",cases);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='lx-radio-memory-', dir='/tmp') as directory:
     work = Path(directory)
     code = work / 'test.c'
-    code.write_text(harness.replace('@OWNERS@', owners) + body + tests)
+    code.write_text(harness.replace('@OWNERS@', owners + route) + body + tests)
     for mode in ('normal', 'sanitized'):
         flags = [] if mode == 'normal' else ['-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                                              '-fno-sanitize-recover=all']
         binary = work / mode
         subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                        '-O1', *flags, str(code), '-o', str(binary)], check=True)
+                        '-O1', *flags, '-I' + str(root), '-I' + str(root / 'drivers'),
+                        str(code), '-o', str(binary)], check=True)
         subprocess.run([str(binary)], check=True, env=dict(os.environ,
                        ASAN_OPTIONS='detect_leaks=1:halt_on_error=1', UBSAN_OPTIONS='halt_on_error=1'))

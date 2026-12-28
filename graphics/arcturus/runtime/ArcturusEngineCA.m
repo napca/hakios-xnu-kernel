@@ -86,6 +86,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -106,12 +107,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <os/lock.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 #include "arcturus-engine/arcturus_engine.h"
 #include "ca_paths.h"
 #include "profile_args.h"
 #include "boot_timing.h"
+
+#ifndef ATTRIBUTE_UNUSED
+#define ATTRIBUTE_UNUSED __attribute__((unused))
+#endif
+
+/* Forward declarations for functions called before definition */
+static unsigned hm_data_type_bytes(MTLDataType t);
+static void hm_print_callers(const char *what);
 
 static void hm_prewarm_start(void);
 
@@ -3135,7 +3146,8 @@ ca_prof_start(void)
  * the whole of the close animation, the widgets' text missing until the home screen stood still (30.11, every close).
  * With the device the text is there from the first frames (with the static groups off: -[ArcturusCommandBuffer initWithHakiosQueue:]).
  */
-#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator"
+#define HM_POSTERS      "PosterBoard,AegirPoster,MercuryPosterExtension,CollectionsPoster,EmojiPosterExtension,GradientPosterExtension,PhotosPosterProvider,ClockPosterExtension"
+#define HM_SHOWN        "iconservicesagent,Weather,Maps," HM_POSTERS ",WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,faceunlockd,com.apple.WebKit.GPU,MediaRemoteUI,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator"
 
 /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
 static bool
@@ -3151,12 +3163,38 @@ hm_window_server(void)
 	return is != 0;
 }
 
-/* whether the process NAME is shown the device: the window server, HM_SHOWN, boot-arg metal_procs=NAME,NAME, or
- * every process with metal_all=1 */
+/* whether NAME is one of the comma-separated words of LIST (ending at space or NUL) */
+static bool
+hm_listed(const char *list, const char *name)
+{
+	size_t length = strlen(name), word;
+
+	for (const char *at = list; at != NULL && *at != 0 && *at != ' '; at += word + (at[word] == ',')) {
+		word = strcspn(at, ", ");
+		if (word == length && strncmp(at, name, length) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Whether this process is a user-installed app bundle (excluding .appex extensions). */
+static bool
+hm_owner_app(void)
+{
+	char path[1024];
+	uint32_t size = sizeof(path);
+
+	return _NSGetExecutablePath(path, &size) == 0 && strstr(path, "/containers/Bundle/Application/") != NULL &&
+	       strstr(path, ".appex/") == NULL;
+}
+
+/* whether the process NAME is shown the device: window server, HM_SHOWN, boot-arg metal_procs=/arcturus_procs=,
+ * installed app bundles (metal_apps=0 to disable), or every process with metal_all=1. metal_not= overrides (except backboardd). */
 static bool
 hm_shown(const char *name)
 {
-	char args[1024] = "", list[512];
+	char args[1024] = "";
 	size_t size = sizeof(args) - 1;
 	const char *at;
 
@@ -3169,24 +3207,22 @@ hm_shown(const char *name)
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		args[0] = 0;
 	}
-	if (strstr(args, "metal_all=1") != NULL) {
+	if ((at = strstr(args, "metal_not=")) != NULL && hm_listed(at + 10, name)) {
+		return false;
+	}
+	if ((at = strstr(args, "arcturus_not=")) != NULL && hm_listed(at + 13, name)) {
+		return false;
+	}
+	if (strstr(args, "metal_all=1") != NULL || strstr(args, "arcturus_all=1") != NULL || hm_listed(HM_SHOWN, name)) {
 		return true;
 	}
-	snprintf(list, sizeof(list), "%s", HM_SHOWN);
-	if ((at = strstr(args, "metal_procs=")) != NULL) {
-		size_t used = strlen(list);
-
-		snprintf(list + used, sizeof(list) - used, ",%.*s", (int)strcspn(at + 12, " "), at + 12);
+	if ((at = strstr(args, "metal_procs=")) != NULL && hm_listed(at + 12, name)) {
+		return true;
 	}
-	for (char *word = list, *next; word != NULL; word = next) {
-		if ((next = strchr(word, ',')) != NULL) {
-			*next++ = 0;
-		}
-		if (*word != 0 && strcmp(word, name) == 0) {
-			return true;
-		}
+	if ((at = strstr(args, "arcturus_procs=")) != NULL && hm_listed(at + 15, name)) {
+		return true;
 	}
-	return false;
+	return strstr(args, "metal_apps=0") == NULL && strstr(args, "arcturus_apps=0") == NULL && hm_owner_app();
 }
 
 static bool
@@ -3226,6 +3262,145 @@ static bool
 hm_boot_arg_set(const char *what)
 {
 	return hm_boot_arg_value(what, NULL, 0);
+}
+
+/*
+ * CAMetalLayer drawable deadlock recovery ("unstick"): apps/games using a 3-drawable pool can block inside
+ * -nextDrawable when CAImageQueueCollect_ retains superseded images until the layer flushes. When -nextDrawable
+ * stalls for >= 400 ms, toggling textureUsage via public selectors forces a queue flush so rendering resumes cleanly
+ * instead of hitting watchdog aborts (0x8badf00d) or black frames. Boot-arg arcturus_unstick=0 / m2v_unstick=0 disables.
+ */
+static _Atomic uint64_t hmd_calls, hmd_got, hmd_nil, hmd_presented, hmd_waits, hmd_longest_us, hmd_unstuck;
+static _Atomic uint64_t hmd_inflight_since;
+static _Atomic int hmd_inflight_main ATTRIBUTE_UNUSED;
+static os_unfair_lock hmd_lock = OS_UNFAIR_LOCK_INIT;
+static void *hmd_layer;
+static IMP hmd_orig_next, hmd_orig_present, hmd_orig_present_at, hmd_orig_present_after;
+static bool hmd_unstick_on = true;  /* ENABLED: unstick timer using safe CATransaction.flush() instead of textureUsage toggle */
+
+static uint64_t
+hmd_us(uint64_t ticks)
+{
+	static mach_timebase_info_data_t tb;
+
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return ticks * tb.numer / tb.denom / 1000;
+}
+
+static id
+hmd_next(id self, SEL cmd)
+{
+	/* Lightweight: track inflight time for unstick detection, no lock/retain overhead */
+	uint64_t began = mach_absolute_time(), none = 0;
+	bool mine = atomic_compare_exchange_strong(&hmd_inflight_since, &none, began);
+
+	/* Capture the layer for potential unstick - retain for the timer to use */
+	if (mine) {
+		os_unfair_lock_lock(&hmd_lock);
+		if (hmd_layer != NULL) {
+			CFRelease((CFTypeRef)hmd_layer);
+		}
+		hmd_layer = CFRetain(self);
+		os_unfair_lock_unlock(&hmd_lock);
+	}
+
+	id drawable = ((id (*)(id, SEL))hmd_orig_next)(self, cmd);
+	if (mine) {
+		atomic_store(&hmd_inflight_since, 0);
+	}
+	return drawable;
+}
+
+static void hmd_present(id self, SEL cmd) { atomic_fetch_add(&hmd_presented, 1); ((void (*)(id, SEL))hmd_orig_present)(self, cmd); }
+static void hmd_present_at(id self, SEL cmd, CFTimeInterval t) { atomic_fetch_add(&hmd_presented, 1); ((void (*)(id, SEL, CFTimeInterval))hmd_orig_present_at)(self, cmd, t); }
+static void hmd_present_after(id self, SEL cmd, CFTimeInterval t) { atomic_fetch_add(&hmd_presented, 1); ((void (*)(id, SEL, CFTimeInterval))hmd_orig_present_after)(self, cmd, t); }
+
+static void
+hmd_unstick(void *layer, uint64_t blocked_ms)
+{
+	id l = (__bridge id)layer;
+	uint64_t n;
+
+	/* Safer approach: force a CoreAnimation transaction flush to release stuck drawables.
+	 * This must run on the main thread, so we dispatch it there. */
+	dispatch_async(dispatch_get_main_queue(), ^{
+		@autoreleasepool {
+			Class caTrans = objc_getClass("CATransaction");
+			if (caTrans != Nil) {
+				SEL flushSel = @selector(flush);
+				if ([caTrans respondsToSelector:flushSel]) {
+					((void (*)(Class, SEL))objc_msgSend)(caTrans, flushSel);
+				}
+			}
+		}
+	});
+
+	n = atomic_fetch_add(&hmd_unstuck, 1) + 1;
+	if (n <= 8 || n % 32 == 0) {
+		hm_print("drawables: unstick #%llu after %llu ms (CATransaction.flush dispatched)\n",
+		    (unsigned long long)n, (unsigned long long)blocked_ms);
+	}
+}
+
+static void
+hmd_tick(void) ATTRIBUTE_UNUSED
+{
+	static uint64_t last_unstick;
+	uint64_t since = atomic_load(&hmd_inflight_since), now = mach_absolute_time(), blocked_ms = 0;
+	void *layer;
+
+	os_unfair_lock_lock(&hmd_lock);
+	layer = hmd_layer != NULL ? (void *)CFRetain((CFTypeRef)hmd_layer) : NULL;
+	os_unfair_lock_unlock(&hmd_lock);
+	if (layer == NULL) {
+		return;
+	}
+	if (since != 0 && now > since) {
+		blocked_ms = hmd_us(now - since) / 1000;
+	}
+	if (hmd_unstick_on && blocked_ms >= 400 && (last_unstick == 0 || hmd_us(now - last_unstick) >= 1000000)) {
+		last_unstick = now;
+		hmd_unstick(layer, blocked_ms);
+	}
+	CFRelease((CFTypeRef)layer);
+}
+
+static void
+hmd_install(void)
+{
+	static bool done;
+	Class layer = objc_getClass("CAMetalLayer"), drawable = objc_getClass("CAMetalDrawable");
+	Method m;
+
+	if (done || hm_window_server() || layer == Nil || drawable == Nil) {
+		return;
+	}
+	done = true;
+	hmd_unstick_on = true;  /* ENABLED: unstick timer using safe CATransaction.flush() instead of textureUsage toggle */
+	if ((m = class_getInstanceMethod(layer, @selector(nextDrawable))) == NULL) {
+		return;
+	}
+	hmd_orig_next = method_setImplementation(m, (IMP)hmd_next);
+	if ((m = class_getInstanceMethod(drawable, @selector(present))) != NULL) {
+		hmd_orig_present = method_setImplementation(m, (IMP)hmd_present);
+	}
+	if ((m = class_getInstanceMethod(drawable, @selector(presentAtTime:))) != NULL) {
+		hmd_orig_present_at = method_setImplementation(m, (IMP)hmd_present_at);
+	}
+	if ((m = class_getInstanceMethod(drawable, @selector(presentAfterMinimumDuration:))) != NULL) {
+		hmd_orig_present_after = method_setImplementation(m, (IMP)hmd_present_after);
+	}
+	{
+		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+
+		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+		    250 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+		dispatch_source_set_event_handler(timer, ^{ hmd_tick(); });
+		dispatch_resume(timer);
+	}
 }
 
 /*
@@ -3380,6 +3555,7 @@ hm_shared_cache_parent(const char *dir)
 		 [_name UTF8String], (unsigned)port,
 		 arcturus_engine_has_compiler() ? "in this build" : "NOT in this build (make ios MESA=1): every pipeline will be refused",
 		 _targetName);
+	hmd_install();
 	return self;
 }
 

@@ -2738,8 +2738,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	IOLockLock(fLock);
 	if (gFps && (fSecStart == 0 || began - fSecStart >= usToAbs(1000000))) {
-		/* a second over: said when anything moved in it (a still screen draws nothing, which is no frame rate) */
-		if (fSecMovingFrames >= 2) {
+		/* a second over: said when anything moved in it (a still screen draws nothing, which is no frame rate); under
+		 * lag the frames do not move enough to reach the moving count, but a second with any frame is still a rate */
+		if (fSecMovingFrames >= 2 || fSecFrames >= 1) {
 			uint64_t moving_us = micros(fSecMoving), start_ms;
 
 			absolutetime_to_nanoseconds(fSecStart, &start_ms);

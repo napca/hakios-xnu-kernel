@@ -577,6 +577,26 @@ static void read_tree(const uint8_t *dtb)
 			break;                  /* FDT_END, or a tree that is not whole */
 		}
 	}
+	/*
+	 * beryllium reference reserved-memory has an RMTFS region at
+	 * 0xf6301000 (2 MiB) that the stock boot DTBs omit. Without it the
+	 * loader and XNU physical allocator could hand firmware-owned pages
+	 * to the OS. Add the exact reference reservation once, never
+	 * duplicating a DTB-provided entry.
+	 */
+	if (beryllium) {
+		const uint64_t rmtfs_base = 0xf6301000ULL, rmtfs_end = 0xf6501000ULL;
+		int found = 0;
+		for (unsigned i = 0; i < reserved_count; i++) {
+			if (reserved[i].base == rmtfs_base && reserved[i].end == rmtfs_end) {
+				found = 1;
+				break;
+			}
+		}
+		if (!found) {
+			add_range(reserved, &reserved_count, rmtfs_base, rmtfs_end - rmtfs_base);
+		}
+	}
 }
 
 /* --- free memory: the RAM less every reserved region, by pages ------------------------------------------------- */

@@ -74,7 +74,20 @@ harness += '\n#undef phys_start\n'
 harness += r'''
 #define ADSP_LO 0x8c500000ULL
 #define ADSP_HI 0x8e300000ULL
-static int overlaps(uint64_t lo, uint64_t hi) { return lo < ADSP_HI && hi > ADSP_LO; }
+#define RMTFS_LO 0xf6301000ULL
+#define RMTFS_HI 0xf6501000ULL
+static const uint64_t wifi_ranges[][2] = {
+ {0x8c500000ULL,0x8e300000ULL}, /* ADSP 30 MiB */
+ {0x8e300000ULL,0x8e400000ULL}, /* WLAN MSA 1 MiB */
+ {0x8e400000ULL,0x95c00000ULL}, /* MPSS 120 MiB */
+ {0x96900000ULL,0x96b00000ULL}, /* MBA 2 MiB */
+ {0xf6301000ULL,0xf6501000ULL}, /* RMTFS 2 MiB */
+};
+static int overlaps(uint64_t lo, uint64_t hi) {
+ for(unsigned i=0;i<sizeof(wifi_ranges)/sizeof(wifi_ranges[0]);i++)
+  if(lo<wifi_ranges[i][1] && hi>wifi_ranges[i][0]) return 1;
+ return 0;
+}
 int main(int argc, char **argv) {
  assert(argc==2 || argc==3); FILE *f=fopen(argv[1],"rb"); assert(f);
  /* A valid short property name need not have 15 readable bytes after it. */
@@ -88,9 +101,12 @@ int main(int argc, char **argv) {
   * modeled span containing the ADSP region; do not call this a live RAM map. */
  if(!ram_count) { add_range(ram,&ram_count,0x80000000ULL,0x180000000ULL); puts("ABL RAM reg absent: modeled 0x80000000..0x200000000 span"); }
  else puts("Captured live Android ABL-populated RAM entries (not XNU run placement)");
- int covered=0;
- for(unsigned i=0;i<reserved_count;i++) covered |= reserved[i].base<=ADSP_LO && reserved[i].end>=ADSP_HI;
- assert(covered);
+ for(unsigned r=0;r<sizeof(wifi_ranges)/sizeof(wifi_ranges[0]);r++) {
+  int covered=0;
+  for(unsigned i=0;i<reserved_count;i++)
+   covered |= reserved[i].base<=wifi_ranges[r][0] && reserved[i].end>=wifi_ranges[r][1];
+  assert(covered);
+ }
  for(unsigned i=0;i<ram_count;i++) { usable[usable_count].base=(ram[i].base+PAGE-1)&~(PAGE-1); usable[usable_count++].end=ram[i].end&~(PAGE-1); }
  for(unsigned i=0;i<reserved_count;i++) subtract(reserved[i].base,reserved[i].end);
  for(unsigned i=0;i<usable_count;i++) assert(!overlaps(usable[i].base,usable[i].end));
@@ -147,16 +163,23 @@ int main(int argc, char **argv) {
  memcpy(map,original,sizeof(map)); map_count=original_count; win_base=win_size=low_dma=0;
  pi.forced_base=ADSP_LO & ~(BASE_ALIGN-1);
  assert(!choose_window(&pi) && !win_size && !low_dma);
+ memcpy(map,original,sizeof(map)); map_count=original_count; win_base=win_size=low_dma=0;
+ pi.forced_base=RMTFS_LO & ~(BASE_ALIGN-1);
+ assert(!choose_window(&pi) && !win_size && !low_dma);
  memcpy(map,original,sizeof(map)); map_count=original_count;
  uint64_t at=ADSP_LO;
  assert(bs_allocate_pages(AllocateAddress,EfiLoaderData,(ADSP_HI-ADSP_LO)/PAGE,&at)==EFI_NOT_FOUND);
  /* Neither the first nor the very last page may be claimed independently. */
  at=ADSP_LO; assert(bs_allocate_pages(AllocateAddress,EfiLoaderData,1,&at)==EFI_NOT_FOUND);
  at=ADSP_HI-PAGE; assert(bs_allocate_pages(AllocateAddress,EfiLoaderData,1,&at)==EFI_NOT_FOUND);
+ at=RMTFS_LO;
+ assert(bs_allocate_pages(AllocateAddress,EfiLoaderData,(RMTFS_HI-RMTFS_LO)/PAGE,&at)==EFI_NOT_FOUND);
+ at=RMTFS_LO; assert(bs_allocate_pages(AllocateAddress,EfiLoaderData,1,&at)==EFI_NOT_FOUND);
+ at=RMTFS_HI-PAGE; assert(bs_allocate_pages(AllocateAddress,EfiLoaderData,1,&at)==EFI_NOT_FOUND);
  at=0xffffffffULL;
  assert(bs_allocate_pages(AllocateMaxAddress,EfiLoaderData,0x8000000/PAGE,&at)==EFI_SUCCESS);
  assert(!overlaps(at,at+0x8000000));
- printf("DTB: RAM=%u reservations=%u, full 30-MiB ADSP excluded; standalone 32-bit allocation probe=%#llx\n",ram_count,reserved_count,(unsigned long long)at);
+ printf("DTB: RAM=%u reservations=%u, ADSP/WLAN-MSA/MPSS/MBA/RMTFS excluded; standalone 32-bit allocation probe=%#llx\n",ram_count,reserved_count,(unsigned long long)at);
  /* Stress every subsequent pool/page allocation, not only the first one. */
  for(unsigned i=0;i<64;i++) { at=0; if(bs_allocate_pages(AllocateAnyPages,EfiBootServicesData,16,&at)!=EFI_SUCCESS) break; assert(!overlaps(at,at+16*PAGE)); }
  free(dtb); return 0;

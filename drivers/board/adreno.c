@@ -2853,6 +2853,16 @@ adreno_operating_speed(const struct adreno_board_profile *p, uint32_t requested)
 		if (p->speed_count <= 4 || p->speeds[4].khz != 596000 || p->speeds[4].level != 320) {
 			return 0;
 		}
+		/* 710 MHz is the A630's top corner (level 416, vote 0x1a00409 in the live RPMh table);
+		 * the GMU's perf table and the DCVS vote both take the index, so asking for 5 is all
+		 * that is needed. The startup corner is still the low one (poco_gmu_start). */
+		if (requested == 5) {
+			if (p->speed_count <= 5 || p->speeds[5].khz != 710000 || p->speeds[5].level != 416) {
+				printf("adreno: beryllium: adreno_speed=5 unverified on this board; using 596 MHz\n");
+				return 4;
+			}
+			return 5;
+		}
 		if (requested && requested != 4) {
 			printf("adreno: beryllium: ignoring adreno_speed=%u; using 596 MHz\n", requested);
 		}

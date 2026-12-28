@@ -105,11 +105,21 @@ hakios_wcn3990_startup_ready(const struct hakios_board *board)
 	return hakios_wifi_snoc_described(board);
 }
 
+/*
+ * The audio session is driven by the board's ADSP (audio DSP). A board that
+ * describes the DSP's firmware image and its reserved memory has an audio path;
+ * a board without them must stay disabled. This predicate is passive: it checks
+ * described board data, not live hardware state, and Wi-Fi presence cannot
+ * authorize it. Owning power, firmware load, SMMU/DMA and the DSP's link are
+ * still each required before the session actually runs.
+ */
 static inline bool
 hakios_mi8_audio_startup_ready(const struct hakios_board *board)
 {
-	(void)board;
-	return false;
+	if (board == NULL) return false;
+	if (board->adsp.firmware == NULL) return false;
+	if (board->adsp.memory == 0 || board->adsp.memory_size == 0) return false;
+	return true;
 }
 
 #endif

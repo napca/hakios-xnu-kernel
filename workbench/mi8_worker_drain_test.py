@@ -30,7 +30,7 @@ static bool wl_early_power,rf_ok,power_ok;
 static void (*wl_ready_fn)(void *);
 static void *wl_ready_arg;
 static void *modem_wl,*modem_hs,*modem_gl,*srn_port;
-static struct { bool active; } mss_kept;
+static struct { bool active; bool halt_unconfirmed; } mss_kept;
 static int modem_remote;
 static unsigned launches,starts,ready_calls,terminations,deallocs,client_destroys,bt_stops;
 static unsigned svc_destroys,gl_destroys,port_closes,halt_calls,reclaims,power_off,smmu_stops,remote_clears,delays,cases;
@@ -69,7 +69,7 @@ static void delay_for_interval(int n,int scale) {
  }
 }
 static int remote_ask_to_stop(void *p,const char *s,int n) { assert(p==&modem_remote && s && n==3000);return 0; }
-static bool mss_halt_and_clocks_off(void *p) { assert(p==&mss_kept);halt_calls++;return halt_ok; }
+static bool mss_halt_and_clocks_off(void *p) { assert(p==&mss_kept);halt_calls++;mss_kept.halt_unconfirmed=!halt_ok;return halt_ok; }
 static void remote_clear_theirs_state(void *p) { assert(p==&modem_remote);remote_clears++; }
 static int rpmh_write(const char *s,uint32_t a,int v) {
  assert(!strcmp(s,"rfclka2") && a==0x104 && !v && !power_off);rf_off++;return rf_ok;
@@ -88,7 +88,7 @@ static void reset(void) {
  wl_early_power=false;wl_rf_vote=rf_off=0;detach_ok=rf_ok=power_ok=true;
  wl_ready_fn=ready;wl_ready_arg=(void *)7;
  modem_wl=(void *)1;modem_hs=(void *)2;modem_gl=(void *)3;srn_port=(void *)4;srn_ops=&ops;
- mss_kept.active=true;halt_ok=reclaim_ok=true;destroy_rc=0;drain_after=0;spawn_fail=false;
+ mss_kept.active=true;mss_kept.halt_unconfirmed=false;halt_ok=reclaim_ok=true;destroy_rc=0;drain_after=0;spawn_fail=false;
  launches=starts=ready_calls=terminations=deallocs=client_destroys=bt_stops=0;
  svc_destroys=gl_destroys=port_closes=halt_calls=reclaims=power_off=smmu_stops=remote_clears=delays=0;
  memset(queued,0,sizeof(queued));
@@ -128,7 +128,7 @@ int main(void) {
  assert(!modem_wl && !modem_hs && !modem_gl && !srn_port && !mss_kept.active && !wl_powered && !modem_kept);
  assert(client_destroys==1 && svc_destroys==1 && gl_destroys==1 && port_closes==1 && halt_calls==1 && reclaims==1 && power_off==1 && smmu_stops==1 && delays==2);cases++;
  reset();halt_ok=false;rproc_stop_mss_and_wlan();
- assert(halt_calls==1 && !reclaims && !remote_clears && !power_off && !smmu_stops && mss_kept.active && modem_kept && wl_powered);cases++;
+ assert(halt_calls==1 && mss_kept.halt_unconfirmed && reclaims==1 && remote_clears==1 && power_off==1 && smmu_stops==1 && !mss_kept.active && !modem_kept && !wl_powered);cases++;
  reset();mss_kept.active=false;rproc_stop_mss_and_wlan();assert(!halt_calls && !reclaims && power_off==1 && smmu_stops==1);cases++;
  reset();reclaim_ok=false;rproc_stop_mss_and_wlan();assert(reclaims==1 && mss_kept.active && modem_kept);cases++;
  for(unsigned failure=0;failure<3;failure++) {

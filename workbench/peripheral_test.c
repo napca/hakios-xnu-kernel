@@ -13,6 +13,23 @@ main(void)
 	assert(!hakios_mi8_audio_startup_ready(&passive_snoc_board));
 	assert(!hakios_wcn3990_startup_ready(NULL));
 	assert(!hakios_mi8_audio_startup_ready(NULL));
+	/* a board that describes the ADSP's firmware image and its reserved memory has an audio path */
+	{
+		struct hakios_board audio;
+		audio = (struct hakios_board){ 0 };
+		audio.adsp.firmware = "fw";
+		audio.adsp.memory = 0x8c500000;
+		audio.adsp.memory_size = 0x1e00000;
+		assert(hakios_mi8_audio_startup_ready(&audio));
+		audio.adsp.firmware = NULL;
+		assert(!hakios_mi8_audio_startup_ready(&audio)); /* no firmware image: no audio path */
+		audio.adsp.firmware = "fw";
+		audio.adsp.memory = 0;
+		assert(!hakios_mi8_audio_startup_ready(&audio)); /* no reserved memory */
+		audio.adsp.memory = 0x8c500000;
+		audio.adsp.memory_size = 0;
+		assert(!hakios_mi8_audio_startup_ready(&audio));
+	}
 	b = (struct hakios_board){ 0 };
 	assert(!hakios_wifi_snoc_described(&b)); /* default wifi.radio_model 0 is not SNOC */
 	assert(hakios_wifi_snoc_mmio_contains(&passive_snoc_board, 0, 0x800000));

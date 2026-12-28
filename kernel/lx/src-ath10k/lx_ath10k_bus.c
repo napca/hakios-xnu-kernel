@@ -21,6 +21,7 @@ static struct {
 	struct platform_driver *drv;
 	struct mutex service;
 	bool initialized, up, starting, stopping, stop_requested, mission, fallback, worker, run;
+	bool mmio_claimed;
 	unsigned tx_active, generation;
 	struct napi_struct *napi;
 	bool napi_enabled, pending;
@@ -512,8 +513,21 @@ static void stop_generation(bool from_start)
 		lx_pause_ms(1);
 	}
 	lx_os_irq_detach_all();
-	if (!lx_pool_finish_packets())
+	bool pool_done = lx_pool_finish_packets();
+	if (!pool_done)
 		lx_tell("lx-ath10k: DMA pool retained after stop\n");
+	lx_os_lock();
+	bool claimed = bus.mmio_claimed;
+	lx_os_unlock();
+	if (claimed) {
+		if (pool_done && lx_os_snoc_mmio_release()) {
+			lx_os_lock();
+			bus.mmio_claimed = false;
+			lx_os_unlock();
+		} else {
+			lx_tell("lx-ath10k: SNOC MMIO ownership retained after stop\n");
+		}
+	}
 	lx_os_lock();
 	bus.stopping = false;
 	lx_os_unlock();
@@ -554,6 +568,14 @@ int lx_start(void)
 	ret = lx_os_thread("ath10k-rings", rings, NULL);
 	if (ret) { bus.worker = bus.run = false; goto out_not_up; }
 	ath10k_debug_mask = lx_os_option("wifi_quiet") ? 0 : ATH10K_DBG_BOOT | ATH10K_DBG_QMI | ATH10K_DBG_SNOC;
+	if (!lx_os_snoc_mmio_claim()) {
+		lx_tell("lx-ath10k: SNOC MMIO ownership refused\n");
+		ret = EBUSY;
+		goto fail;
+	}
+	lx_os_lock();
+	bus.mmio_claimed = true;
+	lx_os_unlock();
 	ret = lx_ath10k_platform_start();
 	if (ret) { lx_tell("lx-ath10k: FAIL probe %d\n", ret); ret = -ret; goto fail; }
 	struct ath10k *ar = platform_get_drvdata(&bus.pdev);

@@ -29,6 +29,14 @@ void	 lx_os_free(void *memory, unsigned long size);
  */
 void	*lx_os_radio_memory(unsigned long size, unsigned long long *address);
 void	*lx_os_map_registers(unsigned long long physical, unsigned long size);	/* never unmapped */
+/*
+ * SNOC MMIO ownership: a start claims the board's exact described window before the driver can
+ * map registers through it. The claim is idempotent for the same owner. Release is allowed only
+ * while nothing has been mapped; once a mapping exists it refuses and retains ownership.
+ * 1 when claimed/released, 0 when refused or retained.
+ */
+int	 lx_os_snoc_mmio_claim(void);
+int	 lx_os_snoc_mmio_release(void);
 
 /* ---- saying things ---- */
 void	 lx_os_print(const char *text);				/* for whoever looks for a fault: may be kept back */

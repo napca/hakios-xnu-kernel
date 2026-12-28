@@ -256,10 +256,14 @@ static vm_offset_t dsi, gcc, dispcc;
 /* ---- backend wled: PMI8998 WLED sink (0x3d900) over SPMI ------------------------------------------- */
 
 #define WLED_SINK_PERIPH        0x3d9u
+#define WLED_SINK_REG_CURR_SINK 0x46u   /* bits 7:4: which strings the last owner left on */
 #define WLED_SINK_REG_SYNC      0x47u
+#define WLED_SINK_REG_ILIM(n)   ((uint8_t)(0x52u + 0x10u * (n)))  /* STR_FULL_SCALE_CURR, bits 3:0 */
 #define WLED_SINK_REG_CABC(n)   ((uint8_t)(0x56u + 0x10u * (n)))
 #define WLED_SINK_REG_BRIGHT(n) ((uint8_t)(0x57u + 0x10u * (n)))
 #define WLED_SINK_STRINGS       4u
+#define WLED_ILIM_MASK          0x0fu   /* the per-string full-scale current is four bits */
+#define WLED_ILIM_FULL          0x0fu   /* what ILIM_MASK at its largest means: full scale */
 #define WLED_RAW_MIN            12u
 #define WLED_RAW_MAX            4095u
 
@@ -267,6 +271,42 @@ static vm_offset_t wled_write_base;
 static uint8_t wled_cabc[WLED_SINK_STRINGS];
 static uint16_t wled_restore[WLED_SINK_STRINGS];
 static bool wled_mixed;
+/*
+ * What the last owner left of the sink's current, read but never written: the 12-bit brightness above is
+ * a duty per string, so the absolute light is that duty times the per-string full-scale current these
+ * registers hold. Nothing in this driver or in the board table sets them (the bootloader's remain), and
+ * the level-1000 ceiling is therefore only as bright as whoever ran last decided. Recorded so a physical
+ * run can say which ceiling it actually measured against instead of assuming full scale.
+ */
+static uint8_t wled_enabled;                    /* REG_CURR_SINK bits 7:4 */
+static uint8_t wled_ilim[WLED_SINK_STRINGS];    /* STR_FULL_SCALE_CURR bits 3:0, per string */
+static bool wled_ilim_known;
+
+/*
+ * Where level 1000 lands. The whole 12-bit range, unless the current limit the last owner left holds a
+ * live string below full scale: then the same duty would be dimmer than full range implies, so the top
+ * of the range is brought down with it. This can only ever lower the ceiling, never raise it.
+ */
+static uint32_t
+wled_ceiling(void)
+{
+	unsigned low = WLED_ILIM_FULL + 1;
+
+	if (!wled_ilim_known) {
+		return WLED_RAW_MAX;            /* nobody said which strings are live: assume the full range */
+	}
+	for (unsigned s = 0; s < WLED_SINK_STRINGS; s++) {
+		if (!(wled_enabled & (0x10u << s))) continue;
+		if (wled_ilim[s] < low) low = wled_ilim[s];
+	}
+	if (low > WLED_ILIM_FULL) {
+		return WLED_RAW_MAX;            /* every live string at full scale: nothing to bring down */
+	}
+	{
+		uint32_t ceiling = (uint32_t)((uint64_t)WLED_RAW_MAX * (low + 1) / (WLED_ILIM_FULL + 1));
+		return ceiling > WLED_RAW_MIN + 1 ? ceiling : WLED_RAW_MIN + 1;
+	}
+}
 
 /* Under the SPMI lock. Try every changed string even after a bus error. */
 static const char *
@@ -398,6 +438,29 @@ wled_start(void)
 		wled_restore[s] = bytes[1] | ((bytes[2] & 0x0fu) << 8);
 		wled_mixed |= wled_restore[s] != wled_restore[0];
 	}
+	/*
+	 * What the last owner left of the current limit, read and never written: it is the other half of
+	 * what this panel's brightness means (see wled_ceiling). A read that fails only costs the record
+	 * of it -- the backend still runs on the full range, which is what it did before these reads
+	 * existed -- so it is not a reason to retire the backend.
+	 */
+	if (problem == NULL) {
+		uint8_t enabled = 0;
+
+		if (hakios_spmi_read(obs, WLED_SINK_REG_CURR_SINK, &enabled, 1) == NULL) {
+			wled_enabled = enabled & 0xf0u;
+			wled_ilim_known = true;
+			for (unsigned s = 0; s < WLED_SINK_STRINGS && wled_ilim_known; s++) {
+				uint8_t ilm = 0;
+
+				if (hakios_spmi_read(obs, WLED_SINK_REG_ILIM(s), &ilm, 1) != NULL) {
+					wled_ilim_known = false;   /* half a picture of the limit is none */
+					break;
+				}
+				wled_ilim[s] = ilm & WLED_ILIM_MASK;
+			}
+		}
+	}
 	if (!problem && base) {
 		wled_write_base = base;
 		for (uint32_t s = 0; s < WLED_SINK_STRINGS; s++) {
@@ -417,10 +480,16 @@ wled_start(void)
 	}
 	say("backlight: wled: channel %d (%#x), initial brightness %u (owner %u)\n", chan, WLED_SINK_PERIPH,
 	    wled_restore[0], hakios_spmi_channel_owner(&arb, chan));
+	if (wled_ilim_known) {
+		say("backlight: wled: current limit left at sink %#x, strings %u %u %u %u of %u (not written)\n",
+		    wled_enabled, wled_ilim[0], wled_ilim[1], wled_ilim[2], wled_ilim[3], WLED_ILIM_FULL);
+	} else {
+		say("backlight: wled: current limit not readable; the full brightness range is assumed\n");
+	}
 	if (mode < 2) return false;
 	shown_raw = wled_restore[0];
 	profile.raw_min = WLED_RAW_MIN;
-	profile.raw_max = WLED_RAW_MAX;
+	profile.raw_max = wled_ceiling();
 	return true;
 }
 

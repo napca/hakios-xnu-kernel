@@ -77,6 +77,11 @@ bool hakios_wifi_dsp_is_up(void) { return false; }
 bool hakios_wifi_radio_address(uint8_t *address __unused) { return false; }
 bool hakios_wifi_network(uint8_t *n __unused, unsigned *nl __unused, uint8_t *p __unused, unsigned *pl __unused) { return false; }
 bool hakios_wifi_radio_msi(unsigned long long *address __unused, uint32_t *data __unused, uint32_t *first __unused) { return false; }
+int mi8_lx_firmware(const char *name __unused, const void **data __unused, unsigned long *size __unused) { return ENXIO; }
+bool mi8_lx_fw_ready(void) { return false; }
+bool mi8_wsmmu_map(uint64_t physical __unused, uint64_t size __unused) { return false; }
+bool mi8_wsmmu_unmap(uint64_t physical __unused, uint64_t size __unused) { return false; }
+bool mi8_lx_irq_lines(uint32_t *first __unused) { return false; }
 const struct hakios_board *hakios_board(void) { return NULL; }
 void hakios_sta_attach(const struct hakios_sta_ops *ops __unused) { }
 void hakios_sta_lost(int error __unused) { }

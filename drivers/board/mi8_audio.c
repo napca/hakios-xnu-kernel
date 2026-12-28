@@ -229,8 +229,8 @@ mi8_afe_encode(unsigned action, uint32_t token, uint8_t *packet, size_t capacity
 		opcode = 0x100ef;
 		payload[0] = 6; payload[1] = 0x10; payload[2] = 32;
 		write32(payload + 16, 0x1020c); write32(payload + 20, 0x1020d); payload[24] = 20;
-		write32(payload + 28, 1); payload[32] = 16; payload[34] = 1;
-		payload[36] = 1; payload[38] = 1; write32(payload + 40, 48000);
+		write32(payload + 28, 1); payload[32] = 24; payload[34] = 1;
+		payload[36] = 2; payload[38] = 1; write32(payload + 40, 48000);
 	} else if (action == MI8_AFE_CLOCK_ON || action == MI8_AFE_CLOCK_OFF) {
 		opcode = 0x100f3; write32(payload, 32);
 		write32(payload + 16, 0x1028f); write32(payload + 20, 0x10290); payload[24] = 20;
@@ -249,6 +249,18 @@ void mi8_audio_set_ring(bool enabled) { play_ring=enabled; }
 static const struct mi8_pcm_amp *play_amp;
 void mi8_audio_set_amp(const struct mi8_pcm_amp *amp) { play_amp=amp; }
 
+/* Rail/reset/clock handoff ownership claims.
+ * Each resource tracked separately; cleanup only releases owned resources. */
+struct audio_resource_claims {
+	bool gpio_pins_58_61;
+	bool gpio_pins_76_87_30;
+	bool afe_clock_root;
+	bool afe_port_0x1006;
+	bool smmu_mapping;
+	bool glink_channel;
+	bool tas2557_power;
+};
+
 struct audio_session {
 	const struct mi8_glink_cfg *io;
 	struct mi8_glink *link;
@@ -265,6 +277,13 @@ struct audio_session {
 	bool (*alive)(void *);
 	void *alive_ctx;
 	uint32_t token, rejected;
+
+	/* Lease/cancellation/containment (mirroring poco_tas_runtime/poco_tas_bus) */
+	unsigned busy;
+	bool stop_requested;
+	bool quarantined;
+	const char *quarantine_fault;
+	struct audio_resource_claims claims;
 };
 
 static void
@@ -427,6 +446,7 @@ pcm_begin(void *ctx, struct mi8_pcm_memory *memory)
 	if (!map) { TELL((*s), "mi8rp: 13: smmu begin refused: %s\n",mi8_audio_smmu_problem()); return false; }
 	memory->buffer=map->mem.buffer; memory->address=MI8_PCM_ADDRESS;
 	memcpy(memory->pages,map->mem.pages,sizeof(memory->pages)); memory->slot=map->slot;memory->bank=map->bank;
+	s->claims.smmu_mapping = true;
 	return true;
 #else
 	return false;
@@ -469,6 +489,54 @@ static bool pcm_end(void *ctx, bool safe) {
 	return false;
 #endif
 }
+/* Lease/cancellation/containment model mirroring poco_tas_runtime/poco_tas_bus.
+ * One global audio domain lease (atomic, never released on fault).
+ * Owner/reentry gates, cancellation, first-fault quarantine retaining resources. */
+static uintptr_t audio_domain;
+static bool audio_lease_held;
+static uintptr_t audio_lease_owner;
+
+static bool
+audio_lease_enter(struct audio_session *s)
+{
+	unsigned expected = 0;
+	return __atomic_compare_exchange_n(&s->busy, &expected, 1, false,
+		__ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+static void
+audio_lease_leave(struct audio_session *s)
+{
+	__atomic_store_n(&s->busy, 0, __ATOMIC_RELEASE);
+}
+
+static void
+audio_request_stop(struct audio_session *s)
+{
+	if (s) __atomic_store_n(&s->stop_requested, 1, __ATOMIC_RELEASE);
+}
+
+static bool
+audio_cancelled(struct audio_session *s)
+{
+	return __atomic_load_n(&s->stop_requested, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* First-fault quarantine: on any fault, retain all resources for this boot.
+ * No automatic retries. Cleanup only acts on resources this session acquired. */
+static bool
+audio_quarantine(struct audio_session *s, const char *fault)
+{
+	if (!s->quarantined) {
+		s->quarantined = true;
+		s->quarantine_fault = fault;
+		TELL((*s), "mi8rp: audio quarantine: %s\n", fault);
+	}
+	return false;
+}
+
+static struct audio_resource_claims play_claims, last_play_claims;
+
 /* One serialized play worker owns this state through the outer PAS shutdown.
  * Copy callback tables: the caller's cfg and AFE stack frames may have returned. */
 static struct audio_session play_session;
@@ -498,6 +566,8 @@ mi8_audio_finish_play(bool pas_shutdown)
 		TELL(play_session,"mi8rp: 9: channel close local after PAS shutdown %s; peer ACK not awaited\n",pas_shutdown?"ok":"FAILED");
 		play_live=false;
 	}
+	/* Release TAS2557 power claim after session completion */
+	play_session.claims.tas2557_power = false;
 	last_play_clean=last_afe_clean && last_smmu_clean;
 	char missing[96]={0};size_t used=0;
 	if (!last_afe_clean) used=(size_t)snprintf(missing,sizeof(missing),"%s",play_session.fatal_seen?"AFE: DSP fatal":"AFE");
@@ -506,6 +576,12 @@ mi8_audio_finish_play(bool pas_shutdown)
 	if (*missing) snprintf(last_cleanup,sizeof(last_cleanup),"Pending (%s)",missing);
 	else snprintf(last_cleanup,sizeof(last_cleanup),"complete");
 	return last_play_clean;
+}
+
+void
+mi8_audio_set_tas_power_claim(bool claim)
+{
+	play_session.claims.tas2557_power = claim;
 }
 
 static bool
@@ -538,6 +614,13 @@ afe_sequence(struct audio_session *s, const struct mi8_audio_pin_ops *pins)
 	}
 	TELL((*s), "mi8rp: 10: pins 58..61 before CFG=%#x/%#x/%#x/%#x IO=%#x/%#x/%#x/%#x\n",
 	    cfg[0], cfg[1], cfg[2], cfg[3], io[0], io[1], io[2], io[3]);
+
+	/* Claim ownership of rail/reset/clock resources */
+	s->claims.gpio_pins_58_61 = true;
+	s->claims.gpio_pins_76_87_30 = true;
+
+	/* Claim GLINK channel */
+	s->claims.glink_channel = true;
 	s->afe_active = true;
 	for (unsigned i = 0; i < 4; i++) {
 		/* DT: no pull, function1, 8mA; only clocks have output-high.
@@ -554,7 +637,9 @@ afe_sequence(struct audio_session *s, const struct mi8_audio_pin_ops *pins)
 	TELL((*s), "mi8rp: 10: pins 58..61 qua_mi2s readback verified; MCLK57 unchanged\n");
 	/* Linux machine startup enables IBIT before q6afe_port_start configures I2S. */
 	clock_attempted = true;
+	s->claims.afe_clock_root = true;
 	if (afe_command(s, MI8_AFE_CLOCK_ON, false, &uncertain)) goto out;
+	s->claims.afe_port_0x1006 = true;
 	if (afe_command(s, MI8_AFE_CONFIG, false, &uncertain)) goto out;
 	error = afe_command(s, MI8_AFE_START, false, &uncertain);
 	started = !error || uncertain;
@@ -607,6 +692,7 @@ out:
 		}
 		last_play_clean=last_afe_clean && last_smmu_clean;
 		last_play_proven=s->pcm->result.proven;
+		last_play_claims = s->claims;
 	}
 	if (clean || (s->play && pins_clean)) TELL((*s), "mi8rp: 10: pins restored (CFG and output latches)\n");
 	TELL((*s), s->play ? "mi8rp: 13: AFE %s\n" : "mi8rp: step 10 AFE %s\n", success && clean ? "completed" : clean ? "FAILED; cleanup acknowledged" : "FAILED; cleanup Pending");

@@ -499,6 +499,65 @@ settle(void)
 	__asm__ volatile ("dsb sy");
 }
 
+/* A VM_WIMG_WCOMB mapping is Device-class memory: every access must be aligned to its own size,
+ * and bcopy() does not honour that. It ends a copy with an overlapping pair of 16-byte stores at
+ * dst+len-32, which is 8-byte unaligned whenever len is not a multiple of 8, and that aborts here
+ * (the "Unaligned kernel data abort" that stopped mss_w2e() writing modem.mdt's 8412-byte metadata
+ * over mba.mbn; mba.mbn itself is a multiple of 16 so its copy survived). Linux does not see this
+ * because its MBA region comes from dma_alloc_coherent(), which is normal non-cacheable memory, and
+ * unaligned accesses are legal there. So the regions the modem reads back are written and checked
+ * one aligned 8-byte word at a time, exactly as the ADSP image walk above does, with byte loops for
+ * what a word cannot cover. `from`/`want` NULL means zero. */
+static void
+wcomb_fill(vm_offset_t io, const uint8_t *from, size_t length)
+{
+	size_t at = 0;
+
+	while (at < length && ((io + at) & 7) != 0) {            /* the head, up to 8-aligned */
+		*(volatile uint8_t *)(io + at) = from != NULL ? from[at] : 0;
+		at++;
+	}
+	while (at + 8 <= length) {
+		uint64_t word = 0;
+
+		if (from != NULL) {
+			memcpy(&word, from + at, 8);          /* normal memory: unaligned is fine */
+		}
+		*(volatile uint64_t *)(io + at) = word;
+		at += 8;
+	}
+	while (at < length) {                                     /* the tail, up to 7 bytes */
+		*(volatile uint8_t *)(io + at) = from != NULL ? from[at] : 0;
+		at++;
+	}
+}
+
+/* the same aligned walk, reading it back: false as soon as a byte differs from `want` */
+static bool
+wcomb_check(vm_offset_t io, const uint8_t *want, size_t length)
+{
+	size_t at = 0;
+
+	while (at < length && ((io + at) & 7) != 0) {
+		if (*(volatile uint8_t *)(io + at) != (want != NULL ? want[at] : 0)) return false;
+		at++;
+	}
+	while (at + 8 <= length) {
+		uint64_t word = *(volatile uint64_t *)(io + at), expect = 0;
+
+		if (want != NULL) {
+			memcpy(&expect, want + at, 8);
+		}
+		if (word != expect) return false;
+		at += 8;
+	}
+	while (at < length) {
+		if (*(volatile uint8_t *)(io + at) != (want != NULL ? want[at] : 0)) return false;
+		at++;
+	}
+	return true;
+}
+
 #define MUTEX_PHYS              0x01f40000ul    /* dt: qcom,ipc-spinlock-sfpb@1f40000, 8 locks (Linux: syscon, stride 0x1000) */
 #define MUTEX_SIZE              0x8000u
 #define MUTEX_SMEM              3               /* Linux sdm845.dtsi: smem hwlocks = <&tcsr_mutex 3> */
@@ -2262,7 +2321,7 @@ modem_rmtfs_prepare(void)
 		if (mapped == 0) return false;
 		rmtfs_map = mapped + offset;
 	}
-	memset((void *)rmtfs_map, 0, size);
+	wcomb_fill(rmtfs_map, NULL, size);
 	settle();
 	if (!assign_mem("rmtfs", (uint32_t)physical, (uint32_t)size, &rmtfs_owners, true, true) ||
 	    rmtfs_owners != shared) {
@@ -3750,21 +3809,13 @@ put_phys(uint64_t phys, const void *from, uint32_t length)
 	if (va == 0) {
 		return false;
 	}
-	if (from) {
-		memcpy((void *)(va + off), from, length);
+	if (from != NULL) {
+		wcomb_fill(va + off, from, length);
 	} else {
-		memset((void *)(va + off), 0, length);
+		wcomb_fill(va + off, NULL, length);
 	}
 	settle();
-	bool same = true;
-	if (from) {
-		same = memcmp((const void *)(va + off), from, length) == 0;
-	} else {
-		const volatile uint8_t *bytes = (const volatile uint8_t *)(va + off);
-		for (uint32_t i = 0; i < length; i++) {
-			if (bytes[i] != 0) { same = false; break; }
-		}
-	}
+	bool same = wcomb_check(va + off, from, length);      /* NULL = expect zeros */
 	ml_io_unmap(va, span);
 	return same;
 }
@@ -3951,10 +4002,54 @@ done:
 
 struct mss_runtime {
 	bool active, released, rails, turned[MSS_CLOCKS];
+	bool halt_unconfirmed;
 	uint64_t mba_owners, mpss_owners;
 	vm_offset_t pdc, restart, tcsr;
 };
 static struct mss_runtime mss_kept;
+
+/* the three AXI halt ports, in the order Linux's q6v5_mba_reclaim asks them (qcom,halt-regs: q6 0x3000, modem 0x5000, nc 0x4000) */
+static const struct { const char *name; vm_offset_t port; } mss_ports[3] = {
+	{ "q6", 0x3000 }, { "modem", 0x5000 }, { "nc", 0x4000 }
+};
+
+static void
+mss_ports_show(struct mss_runtime *rt, const char *when)
+{
+	for (unsigned i = 0; i < 3; i++) {
+		vm_offset_t port = rt->tcsr + mss_ports[i].port;
+		say("mi8rp: mss: %s: halt port %s: req %#x ack %#x idle %#x\n",
+		    when, mss_ports[i].name, rd(port), rd(port + 4), rd(port + 8));
+	}
+}
+
+/* A PDC reset asserted while the modem's AXI master is still transacting faults the whole SoC (the mss=6 crash
+ * loop).  The stop only did the first handshake (STOP -> STOP_ACK); the modem's AXI master is still clocked
+ * because its always-on power domain (AOP load_state) is still on, so the modem port's idle bit stays 0 and its
+ * halt never ACKs.  Linux's modem reclaim takes that power domain down around the reset; do the same: take the
+ * modem's AOP power domain off so its AXI master quiesces, then poll the modem port's idle bit.  Returns true when
+ * the modem port is idle (whether it quiesced here or was already idle). */
+static bool
+mss_modem_quiesce(struct mss_runtime *rt)
+{
+	vm_offset_t port = rt->tcsr + mss_ports[1].port;   /* the modem AXI port */
+	unsigned waited;
+
+	announce(5, "(W2e) back 3b: takes the modem's power domain off so its AXI master quiesces before the PDC reset");
+	if (!qmp_send("{class: image, res: load_state, name: modem, val: off}")) {
+		say("mi8rp: mss: the AOP would not take the modem's power domain off; the port may stay busy\n");
+	}
+	settle();
+	for (waited = 0; waited < 2000 && !rd(port + 8); waited++) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	if (rd(port + 8)) {
+		say("mi8rp: mss: the modem port quiesced (idle after %u ms)\n", waited);
+		return true;
+	}
+	say("mi8rp: mss: THE MODEM PORT IS STILL BUSY after its power domain went off\n");
+	return false;
+}
 
 static bool __attribute__((noinline))
 mss_halt_and_clocks_off(struct mss_runtime *rt)
@@ -3964,24 +4059,52 @@ mss_halt_and_clocks_off(struct mss_runtime *rt)
 	if (rt->released) {
 		announce(5, "(W2e) back 1: halts the q6 AXI port (after half a second for the modem to settle after its stop-ack)");
 		delay_for_interval(500, NSEC_PER_MSEC);
-		halted &= halt_port("q6", rt->tcsr + 0x3000);
-		announce(5, "(W2e) back 2: halts the modem AXI port");
-		halted &= halt_port("modem", rt->tcsr + 0x5000);
-		announce(5, "(W2e) back 3: halts the nc AXI port");
-		halted &= halt_port("nc", rt->tcsr + 0x4000);
-		if (!halted) {
-			say("mi8rp: mss: AXI halt unconfirmed; reset, clocks and released state retained\n");
-			return false;
+		for (unsigned i = 0; i < 3; i++) {
+			announce(5, i == 0 ? "(W2e) back 1: halts the q6 AXI port" :
+			    (i == 1 ? "(W2e) back 2: halts the modem AXI port" : "(W2e) back 3: halts the nc AXI port"));
+			halted &= halt_port(mss_ports[i].name, rt->tcsr + mss_ports[i].port);
 		}
-		announce(5, "(W2e) back 4: puts the modem into reset");
-		mss_reset_assert(rt->pdc, rt->restart);
+		rt->halt_unconfirmed = !halted;
+		if (!halted) {
+			/* Linux does not stop here: q6v5proc_halt_axi_port prints "port failed halt" and
+			 * q6v5_mba_reclaim goes on to the MSS reset, which is what actually takes the
+			 * masters down (a cleared halt request leaves the port halted until reset, and
+			 * the clocks go off a step later).  The ports are therefore read again after
+			 * the reset and after the clocks are off, so the log says whether the memory
+			 * was handed back to a quiet subsystem or not; what is still proved before it
+			 * is given back is the owner mask, in mss_finish_reclaim. */
+			say("mi8rp: mss: a port did not answer the halt; going on as Linux does: the reset, not the halt port, is what stops the subsystem\n");
+		}
+		/* Quiesce the modem (its power domain off) before the PDC reset: the modem port is still busy
+		 * (its halt did not answer) only when its AXI master is still transacting, and that is exactly
+		 * the state in which the PDC reset faults the whole SoC.  When it is idle the reset proceeds
+		 * as before; when it would not quiesce the reset is skipped (the SoC would reset) and the modem
+		 * is still powered off and its memory still reclaimed. */
+		if (rt->halt_unconfirmed && !mss_modem_quiesce(rt)) {
+			say("mi8rp: mss: THE MODEM PORT WOULD NOT QUIESCE: the PDC reset is skipped (the SoC would reset); the modem is off and its memory is still reclaimed\n");
+		} else {
+			announce(5, "(W2e) back 4: puts the modem into reset");
+			mss_reset_assert(rt->pdc, rt->restart);
+		}
 		rt->released = false;
+		if (!halted) {
+			mss_ports_show(rt, "right after the reset");
+		}
 	}
 	announce(5, "(W2e) back 5: turns the clocks off");
 	mss_clocks_off(1, 3, rt->turned);
 	mss_clocks_off(3, MSS_CLOCKS, rt->turned);
 	mss_clocks_off(0, 1, rt->turned);
-	return halted;
+	if (rt->halt_unconfirmed) {
+		mss_ports_show(rt, "after the reset and the clocks off");
+		for (unsigned i = 0; i < 3; i++) {
+			if (!rd(rt->tcsr + mss_ports[i].port + 8)) {
+				say("mi8rp: mss: port %s STILL BUSY after the reset and the clocks off: the halt was not confirmed\n",
+				    mss_ports[i].name);
+			}
+		}
+	}
+	return true;
 }
 
 static bool __attribute__((noinline))
@@ -4050,18 +4173,18 @@ mss_w2e(bool load)
 		say("mi8rp: mss: no MBA mapping\n");
 		goto staging_out;
 	}
-	memcpy((void *)image, mba_file, file_size);
+	wcomb_fill(image, mba_file, file_size);
 	settle();
-	if (memcmp((void *)image, mba_file, file_size) != 0) {
+	if (!wcomb_check(image, mba_file, file_size)) {
 		say("mi8rp: mss: THE MBA IMAGE READS BACK DIFFERENTLY: stops\n");
 		ml_io_unmap(image, MBA_SIZE);
 		goto staging_out;
 	}
 	say("mi8rp: mss: mba.mbn (%u bytes) is in the MBA region and reads back the same\n", file_size);
 	if (load) {
-		memcpy((void *)(image + MBA_META_OFFSET), meta, meta_size);
+		wcomb_fill(image + MBA_META_OFFSET, meta, meta_size);
 		settle();
-		if (memcmp((void *)(image + MBA_META_OFFSET), meta, meta_size) != 0) {
+		if (!wcomb_check(image + MBA_META_OFFSET, meta, meta_size)) {
 			say("mi8rp: mss: THE METADATA READS BACK DIFFERENTLY: stops\n");
 			ml_io_unmap(image, MBA_SIZE);
 			goto staging_out;
@@ -4159,10 +4282,9 @@ mss_w2e(bool load)
 	}
 out:
 	announce(5, "(W2e) takes it all back as Linux q6v5_mba_reclaim does: halt the AXI ports, reset, clocks, memory, rails, QMP");
-	if (!mss_halt_and_clocks_off(&mss_kept)) {
-		mss_kept.active = true;
-		say("mi8rp: mss: A PORT DID NOT HALT: the memory is NOT given back; reset the phone before the next run\n");
-		return;
+	(void)mss_halt_and_clocks_off(&mss_kept);
+	if (mss_kept.halt_unconfirmed) {
+		say("mi8rp: mss: the halt was not confirmed on at least one port; the reset and clocks-off are what quiesced the subsystem\n");
 	}
 	if (back < 6) {
 		mss_kept.active = true;
@@ -4618,7 +4740,11 @@ steps_audio_session(__unused void *parameter, __unused wait_result_t wr)
 	/* Same pre-firmware prepare position as the validated muted diagnostic. */
 	uint64_t end=now_us()+20000000;
 	if (end>audio_play_until-3000000) end=audio_play_until-3000000;
-	mi8_tas_session_start(end);
+	if (!mi8_tas_session_start(end)) {
+		say("mi8rp: audio=5: TAS2557 session start failed\n");
+		goto out;
+	}
+	mi8_audio_set_tas_power_claim(true);
 	audio_play_brief=true;*audio_play_note=0;
 	step_firmware();step_aop();
 	bool image_ok=step_header() && step_image();
@@ -4714,11 +4840,11 @@ wlan_look(void)
 	say("mi8rp: wlan: done: nothing was written\n");
 }
 
-/* The radio's four supplies (docs/wifi-power-irq.md §2): pm8998 LDOs through RPMh VRM registers: +0 voltage in mV, +4 enable, +8 mode (7 = HPM). */
+/* The radio's five supplies (docs/wifi-power-irq.md §2): pm8998 LDOs through RPMh VRM registers: +0 voltage in mV, +4 enable, +8 mode (7 = HPM). */
 static const struct wlan_supply {
 	const char *name;
 	uint32_t millivolts;
-} wlan_supplies[] = { { "ldoa5", 800 }, { "ldoa7", 1800 }, { "ldoa17", 1300 }, { "ldoa25", 3300 } };    /* dt: cx-mx, xo, rfa, ch0 */
+} wlan_supplies[] = { { "ldoa5", 800 }, { "ldoa7", 1800 }, { "ldoa17", 1304 }, { "ldoa25", 3300 }, { "ldoa23", 3300 } };    /* dt: cx-mx, xo (1.3 V rail), rfa (1.304 V), ch0, ch1 */
 
 static bool
 wlan_power(bool on)
@@ -4753,7 +4879,7 @@ wlan_power_experiment(uint32_t level)
 {
 	bool ok;
 
-	announce(9, "(wlan) switches the radio's four supplies on through RPMh: 0.8 V (ldoa5), 1.8 V (ldoa7), 1.3 V (ldoa17), 3.3 V (ldoa25)");
+	announce(9, "(wlan) switches the radio's five supplies on through RPMh: 0.8 V (ldoa5), 1.8 V (ldoa7), 1.304 V (ldoa17), 3.3 V (ldoa25), 3.3 V (ldoa23)");
 	ok = wlan_power(true);
 	say("mi8rp: wlan: the supplies are %s\n", ok ? "ON (every RPMh command was said done)" : "NOT ALL ON");
 	delay_for_interval(20, NSEC_PER_MSEC);
@@ -5038,7 +5164,7 @@ rproc_stop_wsmmu(void)
 static void __attribute__((noinline))
 rproc_stop_mss_and_wlan(void)
 {
-	bool halted = true, wl_done, threads_done;
+	bool wl_done, threads_done;
 
 	__atomic_store_n(&rproc_stopping, true, __ATOMIC_RELEASE);
 	wl_run = false;
@@ -5103,10 +5229,9 @@ rproc_stop_mss_and_wlan(void)
 
 	if (mss_kept.active) {
 		(void)remote_ask_to_stop(&modem_remote, "the modem", 3000);
-		halted = mss_halt_and_clocks_off(&mss_kept);
-		if (!halted) {
-			say("mi8rp: mss: halt unconfirmed; runtime ownership and SMMU retained\n");
-			return;
+		(void)mss_halt_and_clocks_off(&mss_kept);
+		if (mss_kept.halt_unconfirmed) {
+			say("mi8rp: mss: the halt was not confirmed on at least one port; the reset and clocks-off are what quiesced the subsystem\n");
 		}
 		remote_clear_theirs_state(&modem_remote);
 	}

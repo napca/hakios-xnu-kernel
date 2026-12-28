@@ -29,7 +29,7 @@ struct mi8_tas_io {
 struct mi8_tas_result {
 	const char *stage, *error;
 	unsigned commands, transfers, nacks, arbitration, timeouts, blocks;
-	bool ok, pins_restored, clocks_restored, se_restored, reset_low;
+	bool ok, pins_restored, clocks_restored, se_restored, reset_low, bb_stop_idle;
 };
 bool mi8_tas2557_run(const struct mi8_tas_io *, const uint8_t *, size_t,
     uint64_t, struct mi8_tas_result *);
@@ -78,7 +78,7 @@ void mi8_tas2557_prepare(uint64_t deadline);
 void mi8_tas2557_prepare_tone(uint64_t deadline);
 void mi8_tas2557_prepare_clip(uint64_t deadline);
 void mi8_tas2557_probe(uint64_t deadline);
-void mi8_tas_session_start(uint64_t deadline);
+bool mi8_tas_session_start(uint64_t deadline);
 void mi8_tas_session_panic_tick(uint64_t now_us);
 bool mi8_tas_session_join(void);
 #endif

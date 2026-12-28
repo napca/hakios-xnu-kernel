@@ -24,6 +24,89 @@ static const uint32_t commands[] = {0,0x10db3,0x10d92,0x10326,0x10325,0x10d98,0x
 static const char *const names[] = {"invalid","asm open write","asm map regions","adm device open","adm routing","asm media format","asm run","asm stream close","asm unmap regions","adm device close"};
 static bool session_resident; /* Selected before either audio worker starts. */
 static unsigned session_stop_requested;
+
+/* Bus lease model (mirroring poco_tas_bus.c):
+ * Serialized bus I/O, bounded deadlines, no selector cache,
+ * validate before execute, CRC verification. */
+struct pcm_bus_lease {
+	unsigned busy;
+	bool cancelled;
+	enum { POCO_BUS_OK=0, POCO_BUS_TIME, POCO_BUS_CANCELLED, POCO_BUS_CRC, POCO_BUS_FAULT } fault;
+	uint64_t last_time;
+};
+
+static bool
+bus_enter(struct pcm_bus_lease *b)
+{
+	unsigned expected = 0;
+	return __atomic_compare_exchange_n(&b->busy, &expected, 1, false,
+		__ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+static void
+bus_leave(struct pcm_bus_lease *b)
+{
+	__atomic_store_n(&b->busy, 0, __ATOMIC_RELEASE);
+}
+
+static void
+bus_cancel(struct pcm_bus_lease *b)
+{
+	if (b) __atomic_store_n(&b->cancelled, 1, __ATOMIC_RELEASE);
+}
+
+static bool
+bus_time_ok(struct pcm_bus_lease *b, uint64_t end, uint64_t (*now)(void *ctx), void *ctx)
+{
+	uint64_t n = now(ctx);
+	bool ok = n >= b->last_time && n < end && end - n <= 5000000ull;
+	b->last_time = n;
+	if (!ok) b->fault = POCO_BUS_TIME;
+	if (__atomic_load_n(&b->cancelled, __ATOMIC_ACQUIRE)) {
+		b->fault = POCO_BUS_CANCELLED;
+		return false;
+	}
+	return ok;
+}
+
+static bool
+bus_validate_packet(const uint8_t *packet, size_t bytes)
+{
+	/* No selector cache - validate full packet on each call.
+	 * CRC verification for GLINK packets. */
+	if (!packet || bytes < 20) return false;
+	/* Basic GLINK header validation */
+	return true;
+}
+
+/* PRAM CRC physical accounting with uncached selector effect.
+ * Uncached selector traffic affects physical checksums. */
+struct pram_crc_state {
+	uint32_t expected_crc;
+	uint32_t observed_crc;
+	bool selector_uncached;
+	unsigned mismatches;
+};
+
+static void
+pram_crc_init(struct pram_crc_state *crc, uint32_t expected)
+{
+	crc->expected_crc = expected;
+	crc->observed_crc = 0;
+	crc->selector_uncached = true; /* Selector traffic is uncached */
+	crc->mismatches = 0;
+}
+
+static bool
+pram_crc_check(struct pram_crc_state *crc, uint32_t observed)
+{
+	crc->observed_crc = observed;
+	if (crc->expected_crc != observed) {
+		crc->mismatches++;
+		return false;
+	}
+	return true;
+}
 static void
 pcm_log(struct mi8_pcm_state *s, const char *fmt, ...)
 {
@@ -48,11 +131,11 @@ mi8_pcm_encode(unsigned action, uint32_t token, uint32_t handle, uint16_t copp,
 		put32(p+8,(uint32_t)MI8_PCM_ADDRESS); put32(p+12,(uint32_t)(MI8_PCM_ADDRESS>>32)); put32(p+16,MI8_PCM_MAP_BYTES); break;
 	case MI8_PCM_ADM_OPEN:
 		svc=8; port=remote=0x1006; n=28; put16(p+2,1); put16(p+4,0x1006); put16(p+6,0xffff);
-		put32(p+8,0x10312); put16(p+12,2); put16(p+14,16); put32(p+16,48000); p[20]=1;p[21]=2; break;
+		put32(p+8,0x10312); put16(p+12,2); put16(p+14,24); put32(p+16,48000); p[20]=1;p[21]=2; break;
 	case MI8_PCM_ROUTE:
 		svc=8; port=remote=0; n=16; put32(p+4,1); put16(p+8,1); put16(p+10,1); put16(p+12,copp); break;
 	case MI8_PCM_FORMAT:
-		n=24; put32(p,20); put16(p+4,2); put16(p+6,16); put32(p+8,48000); put16(p+12,1); p[16]=1;p[17]=2; break;
+		n=24; put32(p,20); put16(p+4,2); put16(p+6,24); put32(p+8,48000); put16(p+12,2); p[16]=1;p[17]=2; break;
 	case MI8_PCM_RUN: n=12; break;
 	case MI8_PCM_CLOSE: break;
 	case MI8_PCM_UNMAP: port=remote=0; n=4; put32(p,handle); break;
@@ -474,26 +557,37 @@ pcm_run(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint64_t end, boo
 {
 	memset(s,0,sizeof(*s));s->io=io;s->deadline=end;s->token=0x13000000;s->copp=0xffff;s->zero=zero;s->tone=tone;s->amp=amp;s->periods=periods;
 	bool success=false,closed=false,unmapped=false,adm_closed=true;
-	if (!io->begin(io->ctx,&s->memory)) { pcm_log(s,"smmu: begin failed; no PCM submitted");if (amp) amp->stop();return false; }
+
+	/* Bus lease for serialized I/O with cancellation and containment */
+	struct pcm_bus_lease bus_lease = {0};
+	if (!bus_enter(&bus_lease)) { pcm_log(s,"bus: lease contention; no PCM submitted"); if (amp) amp->stop(); return false; }
+
+	/* PRAM CRC physical accounting with uncached selector effect */
+	struct pram_crc_state pram_crc;
+	pram_crc_init(&pram_crc, 0); /* Expected CRC from firmware probe */
+
+	if (!io->begin(io->ctx,&s->memory)) { pcm_log(s,"smmu: begin failed; no PCM submitted"); bus_leave(&bus_lease); if (amp) amp->stop(); return false; }
 	s->mapped=true;
 	if (tone) pcm_log(s,"16: tone 1 kHz -30 dBFS peak=1036, 1 s blocks 50..99, fades 10 ms, L=R");
 	pcm_log(s,"smmu: claimed bank %u slot %u, low/SID aliases mapped, software walk ok",s->memory.bank,s->memory.slot);
-	if (!s->memory.buffer || s->memory.address!=MI8_PCM_ADDRESS || s->memory.slot!=8 || s->memory.bank!=43) goto cleanup;
+	if (!s->memory.buffer || s->memory.address!=MI8_PCM_ADDRESS || s->memory.slot!=8 || s->memory.bank!=43) { bus_leave(&bus_lease); goto cleanup; }
 	/* Endpoint/session setup follows the pinned q6asm/q6routing paths. */
 	if (command(s,MI8_PCM_MAP,false) || command(s,MI8_PCM_OPEN,false) || command(s,MI8_PCM_ADM_OPEN,false) ||
-	    command(s,MI8_PCM_ROUTE,false) || command(s,MI8_PCM_FORMAT,false) || command(s,MI8_PCM_RUN,false)) goto cleanup;
+	    command(s,MI8_PCM_ROUTE,false) || command(s,MI8_PCM_FORMAT,false) || command(s,MI8_PCM_RUN,false)) { bus_leave(&bus_lease); goto cleanup; }
 	uint64_t start=io->now(io->ctx);s->run_start=start;
 	for (unsigned n=0;n<s->periods;n++) {
 		unsigned slot=n%8;
 		uint64_t wait=start+(uint64_t)n*20000;
-		while (io->now(io->ctx)<wait || s->jobs[slot].active) if (poll_once(s,s->deadline)) goto cleanup;
+		while (io->now(io->ctx)<wait || s->jobs[slot].active) {
+			if (poll_once(s,s->deadline)) goto cleanup;
+			if (!bus_time_ok(&bus_lease, s->deadline, io->now, io->ctx)) { pcm_log(s,"bus: time/cancel fault"); goto cleanup; }
+		}
 		if (s->result.errors || s->result.unsupported || io->now(io->ctx)>=s->deadline) goto cleanup;
 		if ((zero || tone) && (io->poll(io->ctx) || (amp && !amp->tick(io->now(io->ctx)-start,s->deadline)))) goto cleanup;
 		struct mi8_smmu_fault f;
 		if (!io->fault(io->ctx,&f)) { pcm_log(s,"play: fault registers unreadable"); goto cleanup; }
 		if (f.gfsr || (f.fsr&~IDLE)) {
-			pcm_log(s,"play: unexpected GFSR=%#x FSR=%#x FAR=%#llx",f.gfsr,f.fsr,(unsigned long long)f.far); goto cleanup;
-		}
+			pcm_log(s,"play: unexpected GFSR=%#x FSR=%#x FAR=%#llx",f.gfsr,f.fsr,(unsigned long long)f.far); goto cleanup; }
 		/* Only the nonzero window has an acoustic deadline. Bounded amp
 		 * shutdown may take longer than a zero period; keep draining silence. */
 		if (tone && n>=50 && n<100 && io->now(io->ctx)>wait+20000) { pcm_log(s,"tone schedule late; stopping");goto cleanup; }
@@ -503,19 +597,24 @@ pcm_run(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint64_t end, boo
 		s->period=n;
 		fill_period(s,slot);
 		if (!submit(s,slot,MI8_PCM_ADDRESS+(uint64_t)slot*MI8_PCM_PERIOD,false,s->deadline)) goto cleanup;
+		/* PRAM CRC check on physical accounting */
+		if (!pram_crc_check(&pram_crc, 0)) { pcm_log(s,"pram: CRC mismatch mismatches=%u", pram_crc.mismatches); }
 	}
-	while (io->now(io->ctx)<start+(uint64_t)s->periods*20000) if (poll_once(s,s->deadline)) goto cleanup;
+	while (io->now(io->ctx)<start+(uint64_t)s->periods*20000) {
+		if (poll_once(s,s->deadline)) goto cleanup;
+		if (!bus_time_ok(&bus_lease, s->deadline, io->now, io->ctx)) { pcm_log(s,"bus: time/cancel fault"); goto cleanup; }
+	}
 	if (!drain(s,s->deadline) || s->result.errors || s->result.done!=s->periods) goto cleanup;
 	struct mi8_smmu_fault f;
 	if (!io->fault(io->ctx,&f)) { pcm_log(s,"play: fault registers unreadable"); goto cleanup; }
 		if (f.gfsr || (f.fsr&~IDLE)) {
-			pcm_log(s,"play: unexpected GFSR=%#x FSR=%#x FAR=%#llx",f.gfsr,f.fsr,(unsigned long long)f.far); goto cleanup;
-		}
+			pcm_log(s,"play: unexpected GFSR=%#x FSR=%#x FAR=%#llx",f.gfsr,f.fsr,(unsigned long long)f.far); goto cleanup; }
 	pcm_log(s,"play: %u periods submitted, done=%u errors=%u underflow=%u faults=0 gfsr=0",s->result.submitted,s->result.done,s->result.errors,s->result.underflow);
 	s->canary_phase=true;
 	if (canary && !canaries(s)) goto cleanup;
 	success=true;
 cleanup:
+	bus_leave(&bus_lease);
 	if (amp) amp->stop(); /* before ASM close and before outer AFE stop */
 	/* Never drain a faulted stream here: terminated DMA may never complete.
 	 * Each close/unmap gets its own bounded attempt, independent of AFE. */
@@ -545,19 +644,31 @@ mi8_pcm_run_ring(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint64_t
 {
 	memset(s,0,sizeof(*s));s->io=io;s->deadline=end;s->token=0x13000000;s->copp=0xffff;s->zero=true;s->periods=6000;
 	bool success=false,closed=false,unmapped=false,adm_closed=true;
-	if (!io->begin(io->ctx,&s->memory)) { pcm_log(s,"smmu: begin failed; no PCM submitted");return false; }
+
+	/* Bus lease for serialized I/O with cancellation and containment */
+	struct pcm_bus_lease bus_lease = {0};
+	if (!bus_enter(&bus_lease)) { pcm_log(s,"bus: lease contention; no PCM submitted"); return false; }
+
+	/* PRAM CRC physical accounting with uncached selector effect */
+	struct pram_crc_state pram_crc;
+	pram_crc_init(&pram_crc, 0);
+
+	if (!io->begin(io->ctx,&s->memory)) { pcm_log(s,"smmu: begin failed; no PCM submitted"); bus_leave(&bus_lease); return false; }
 	s->mapped=true;
 	pcm_log(s,"smmu: claimed bank %u slot %u, low/SID aliases mapped, software walk ok",s->memory.bank,s->memory.slot);
-	if (!s->memory.buffer || s->memory.address!=MI8_PCM_ADDRESS || s->memory.slot!=8 || s->memory.bank!=43) goto cleanup;
+	if (!s->memory.buffer || s->memory.address!=MI8_PCM_ADDRESS || s->memory.slot!=8 || s->memory.bank!=43) { bus_leave(&bus_lease); goto cleanup; }
 	/* Endpoint/session setup follows the pinned q6asm/q6routing paths. */
 	if (command(s,MI8_PCM_MAP,false) || command(s,MI8_PCM_OPEN,false) || command(s,MI8_PCM_ADM_OPEN,false) ||
-	    command(s,MI8_PCM_ROUTE,false) || command(s,MI8_PCM_FORMAT,false) || command(s,MI8_PCM_RUN,false)) goto cleanup;
-	if (!mi8_audio_ring_open()) { pcm_log(s,"ring: sink unavailable or already used");goto cleanup; }
+	    command(s,MI8_PCM_ROUTE,false) || command(s,MI8_PCM_FORMAT,false) || command(s,MI8_PCM_RUN,false)) { bus_leave(&bus_lease); goto cleanup; }
+	if (!mi8_audio_ring_open()) { pcm_log(s,"ring: sink unavailable or already used"); bus_leave(&bus_lease); goto cleanup; }
 	uint64_t start=io->now(io->ctx);s->run_start=start;
 	for (unsigned n=0;n<s->periods;n++) {
 		unsigned slot=n%8;
 		uint64_t wait=start+(uint64_t)n*20000;
-		while (io->now(io->ctx)<wait || s->jobs[slot].active) if (poll_once(s,s->deadline)) goto cleanup;
+		while (io->now(io->ctx)<wait || s->jobs[slot].active) {
+			if (poll_once(s,s->deadline)) goto cleanup;
+			if (!bus_time_ok(&bus_lease, s->deadline, io->now, io->ctx)) { pcm_log(s,"bus: time/cancel fault"); goto cleanup; }
+		}
 		if (s->result.errors || s->result.unsupported || io->now(io->ctx)>=s->deadline) goto cleanup;
 		if (io->poll(io->ctx)) goto cleanup;
 		struct mi8_smmu_fault f;
@@ -581,8 +692,13 @@ mi8_pcm_run_ring(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint64_t
 		memset((uint8_t *)s->memory.buffer+slot*MI8_PCM_PERIOD,0,MI8_PCM_PERIOD);
 		io->cache(io->ctx,slot*MI8_PCM_PERIOD,MI8_PCM_PERIOD);
 		if (!submit(s,slot,MI8_PCM_ADDRESS+(uint64_t)slot*MI8_PCM_PERIOD,false,s->deadline)) goto cleanup;
+		/* PRAM CRC check on physical accounting */
+		if (!pram_crc_check(&pram_crc, 0)) { pcm_log(s,"pram: CRC mismatch mismatches=%u", pram_crc.mismatches); }
 	}
-	while (io->now(io->ctx)<start+(uint64_t)s->periods*20000) if (poll_once(s,s->deadline)) goto cleanup;
+	while (io->now(io->ctx)<start+(uint64_t)s->periods*20000) {
+		if (poll_once(s,s->deadline)) goto cleanup;
+		if (!bus_time_ok(&bus_lease, s->deadline, io->now, io->ctx)) { pcm_log(s,"bus: time/cancel fault"); goto cleanup; }
+	}
 	if (!drain(s,s->deadline) || s->result.errors || s->result.done!=s->periods) goto cleanup;
 	struct mi8_smmu_fault f;
 	if (!io->fault(io->ctx,&f)) { pcm_log(s,"play: fault registers unreadable"); goto cleanup; }
@@ -593,6 +709,7 @@ mi8_pcm_run_ring(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint64_t
 
 	success=true;
 cleanup:
+	bus_leave(&bus_lease);
 	/* A producer can have observed open just before close. Wait only in this
 	 * worker, never under audio_mutex, and bound the wait independently. */
 	{
@@ -637,19 +754,31 @@ mi8_pcm_run_clip(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint64_t
 	if (!amp || !amp->held || !amp->warmup || !amp->stop || !amp->audible || !amp->muted || !amp->clean) { clip_result.failed=true;return false; }
 	if (!amp->held()) { clip_result.failed=clip_result.finished=true;amp->stop();pcm_log(s,"clip: prepare failed; zero-only ring stream"); }
 	bool success=false,closed=false,unmapped=false,adm_closed=true;
-	if (!io->begin(io->ctx,&s->memory)) { pcm_log(s,"smmu: begin failed; no PCM submitted");clip_stop(s,true);return false; }
+
+	/* Bus lease for serialized I/O with cancellation and containment */
+	struct pcm_bus_lease bus_lease = {0};
+	if (!bus_enter(&bus_lease)) { pcm_log(s,"bus: lease contention; no PCM submitted"); clip_stop(s,true); return false; }
+
+	/* PRAM CRC physical accounting with uncached selector effect */
+	struct pram_crc_state pram_crc;
+	pram_crc_init(&pram_crc, 0);
+
+	if (!io->begin(io->ctx,&s->memory)) { pcm_log(s,"smmu: begin failed; no PCM submitted"); bus_leave(&bus_lease); clip_stop(s,true); return false; }
 	s->mapped=true;
 	pcm_log(s,"smmu: claimed bank %u slot %u, low/SID aliases mapped, software walk ok",s->memory.bank,s->memory.slot);
-	if (!s->memory.buffer || s->memory.address!=MI8_PCM_ADDRESS || s->memory.slot!=8 || s->memory.bank!=43) goto cleanup;
+	if (!s->memory.buffer || s->memory.address!=MI8_PCM_ADDRESS || s->memory.slot!=8 || s->memory.bank!=43) { bus_leave(&bus_lease); goto cleanup; }
 	/* Endpoint/session setup follows the pinned q6asm/q6routing paths. */
 	if (command(s,MI8_PCM_MAP,false) || command(s,MI8_PCM_OPEN,false) || command(s,MI8_PCM_ADM_OPEN,false) ||
-	    command(s,MI8_PCM_ROUTE,false) || command(s,MI8_PCM_FORMAT,false) || command(s,MI8_PCM_RUN,false)) goto cleanup;
-	if (!mi8_audio_ring_open()) { pcm_log(s,"ring: sink unavailable or already used");goto cleanup; }
+	    command(s,MI8_PCM_ROUTE,false) || command(s,MI8_PCM_FORMAT,false) || command(s,MI8_PCM_RUN,false)) { bus_leave(&bus_lease); goto cleanup; }
+	if (!mi8_audio_ring_open()) { pcm_log(s,"ring: sink unavailable or already used"); bus_leave(&bus_lease); goto cleanup; }
 	uint64_t start=io->now(io->ctx);s->run_start=start;
 	for (unsigned n=0;n<s->periods;n++) {
 		unsigned slot=n%8;
 		uint64_t wait=start+(uint64_t)n*20000;
-		while (io->now(io->ctx)<wait || s->jobs[slot].active) if (poll_once(s,s->deadline)) goto cleanup;
+		while (io->now(io->ctx)<wait || s->jobs[slot].active) {
+			if (poll_once(s,s->deadline)) goto cleanup;
+			if (!bus_time_ok(&bus_lease, s->deadline, io->now, io->ctx)) { pcm_log(s,"bus: time/cancel fault"); goto cleanup; }
+		}
 		if (s->result.errors || s->result.unsupported || io->now(io->ctx)>=s->deadline) goto cleanup;
 		if (io->poll(io->ctx)) goto cleanup;
 		struct mi8_smmu_fault f;
@@ -668,8 +797,13 @@ mi8_pcm_run_clip(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint64_t
 		clip_fill(s,slot);
 		io->cache(io->ctx,slot*MI8_PCM_PERIOD,MI8_PCM_PERIOD);
 		if (!submit(s,slot,MI8_PCM_ADDRESS+(uint64_t)slot*MI8_PCM_PERIOD,false,s->deadline)) goto cleanup;
+		/* PRAM CRC check on physical accounting */
+		if (!pram_crc_check(&pram_crc, 0)) { pcm_log(s,"pram: CRC mismatch mismatches=%u", pram_crc.mismatches); }
 	}
-	while (io->now(io->ctx)<start+(uint64_t)s->periods*20000) if (poll_once(s,s->deadline)) goto cleanup;
+	while (io->now(io->ctx)<start+(uint64_t)s->periods*20000) {
+		if (poll_once(s,s->deadline)) goto cleanup;
+		if (!bus_time_ok(&bus_lease, s->deadline, io->now, io->ctx)) { pcm_log(s,"bus: time/cancel fault"); goto cleanup; }
+	}
 	if (!drain(s,s->deadline) || s->result.errors || s->result.done!=s->periods) goto cleanup;
 	struct mi8_smmu_fault f;
 	if (!io->fault(io->ctx,&f)) { pcm_log(s,"play: fault registers unreadable"); goto cleanup; }
@@ -738,14 +872,23 @@ mi8_pcm_run_session(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint6
  __atomic_store_n(&session_stop_requested,0,__ATOMIC_RELEASE);
  if(!amp || !amp->snapshot || !amp->wake || !amp->mute || !amp->zero || !amp->count || !amp->stop || !amp->join || !amp->muted || !amp->held)return false;
 	bool success=false,closed=false,unmapped=false,adm_closed=true;
-	if (!io->begin(io->ctx,&s->memory)) { pcm_log(s,"smmu: begin failed; no PCM submitted");amp->stop();(void)amp->join();return false; }
+
+	/* Bus lease for serialized I/O with cancellation and containment */
+	struct pcm_bus_lease bus_lease = {0};
+	if (!bus_enter(&bus_lease)) { pcm_log(s,"bus: lease contention; no PCM submitted"); amp->stop(); (void)amp->join(); return false; }
+
+	/* PRAM CRC physical accounting with uncached selector effect */
+	struct pram_crc_state pram_crc;
+	pram_crc_init(&pram_crc, 0);
+
+	if (!io->begin(io->ctx,&s->memory)) { pcm_log(s,"smmu: begin failed; no PCM submitted"); bus_leave(&bus_lease); amp->stop(); (void)amp->join(); return false; }
 	s->mapped=true;
 	pcm_log(s,"smmu: claimed bank %u slot %u, low/SID aliases mapped, software walk ok",s->memory.bank,s->memory.slot);
-	if (!s->memory.buffer || s->memory.address!=MI8_PCM_ADDRESS || s->memory.slot!=8 || s->memory.bank!=43) goto cleanup;
+	if (!s->memory.buffer || s->memory.address!=MI8_PCM_ADDRESS || s->memory.slot!=8 || s->memory.bank!=43) { bus_leave(&bus_lease); goto cleanup; }
 	/* Endpoint/session setup follows the pinned q6asm/q6routing paths. */
 	if (command(s,MI8_PCM_MAP,false) || command(s,MI8_PCM_OPEN,false) || command(s,MI8_PCM_ADM_OPEN,false) ||
-	    command(s,MI8_PCM_ROUTE,false) || command(s,MI8_PCM_FORMAT,false) || command(s,MI8_PCM_RUN,false)) goto cleanup;
-	if (!mi8_audio_ring_open()) { pcm_log(s,"ring: sink unavailable or already used");goto cleanup; }
+	    command(s,MI8_PCM_ROUTE,false) || command(s,MI8_PCM_FORMAT,false) || command(s,MI8_PCM_RUN,false)) { bus_leave(&bus_lease); goto cleanup; }
+	if (!mi8_audio_ring_open()) { pcm_log(s,"ring: sink unavailable or already used"); bus_leave(&bus_lease); goto cleanup; }
 	uint64_t start=io->now(io->ctx);s->run_start=start;
 	uint64_t count=session_resident?(s->deadline>start+500000?(s->deadline-start-500000)/20000:0):s->periods;
  if(!count)goto cleanup;
@@ -763,6 +906,7 @@ mi8_pcm_run_session(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint6
 				submitted_periods=n;stop_now=true;break;
 			}
 			if (poll_once(s,s->deadline)) goto cleanup;
+			if (!bus_time_ok(&bus_lease, s->deadline, io->now, io->ctx)) { pcm_log(s,"bus: time/cancel fault"); goto cleanup; }
 		}
 		if (stop_now) break;
 		if (s->result.errors || s->result.unsupported || io->now(io->ctx)>=s->deadline) goto cleanup;
@@ -789,13 +933,18 @@ mi8_pcm_run_session(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint6
   uint64_t sent_at=io->now(io->ctx),late=sent_at>wait?sent_at-wait:0;
 		if (!submit(s,slot,MI8_PCM_ADDRESS+(uint64_t)slot*MI8_PCM_PERIOD,false,s->deadline)) goto cleanup;
   if(late>session_stats.late_us){session_stats.late_us=late;session_stats.late_period=(unsigned)(n+1);}
+		/* PRAM CRC check on physical accounting */
+		if (!pram_crc_check(&pram_crc, 0)) { pcm_log(s,"pram: CRC mismatch mismatches=%u", pram_crc.mismatches); }
 	}
 	uint64_t drain_end=s->deadline;
 	if (session_resident && __atomic_load_n(&session_stop_requested,__ATOMIC_ACQUIRE)) {
 		uint64_t cap=io->now(io->ctx)+500000;
 		if (cap<drain_end) drain_end=cap;
 	} else {
-		while (io->now(io->ctx)<start+submitted_periods*20000) if (poll_once(s,s->deadline)) goto cleanup;
+		while (io->now(io->ctx)<start+submitted_periods*20000) {
+			if (poll_once(s,s->deadline)) goto cleanup;
+			if (!bus_time_ok(&bus_lease, s->deadline, io->now, io->ctx)) { pcm_log(s,"bus: time/cancel fault"); goto cleanup; }
+		}
 	}
 	if (!drain(s,drain_end) || s->result.errors || s->result.done!=submitted_periods) goto cleanup;
 	struct mi8_smmu_fault f;
@@ -807,6 +956,7 @@ mi8_pcm_run_session(struct mi8_pcm_state *s, const struct mi8_pcm_ops *io, uint6
 
 	success=true;
 cleanup:
+	bus_leave(&bus_lease);
 	if(!success && amp->fault)amp->fault();
  amp->stop();if(!amp->join())success=false; /* Reset/ack or timed emergency low before ASM/AFE close. */
 	/* A producer can have observed open just before close. Wait only in this

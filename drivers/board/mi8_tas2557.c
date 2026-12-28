@@ -201,11 +201,27 @@ bb_transfer(struct tas *t,bool receive,uint8_t *bytes,unsigned n,bool stretch)
 {
 	bool ok;
 	t->r->transfers++;t->active=true;
+	uint64_t limit=now(t)+50000;
 	ok=bb_start(t) && bb_byte(t,(uint8_t)(0x4c<<1|(receive?1:0)),NULL,false);
-	for (unsigned i=0;ok && i<n;i++) ok=receive?bb_byte(t,0,&bytes[i],i+1<n):bb_byte(t,bytes[i],NULL,false);
-	/* stretch: keep the bus for the repeated start of the read that follows */
-	if (!ok || !stretch) ok=bb_stop(t) && ok;
-	return ok;
+	for (unsigned i=0;ok && i<n;i++) {
+		if (now(t)>=limit) { ok=false; t->r->timeouts++; fail(t,"bb_transfer timeout"); break; }
+		ok=receive?bb_byte(t,0,&bytes[i],i+1<n):bb_byte(t,bytes[i],NULL,false);
+	}
+	/* stretch: keep the bus for the repeated start of the read that follows.
+	 * On timeout/error with stretch, still attempt STOP and report idle state. */
+	bool stop_ok=false;
+	if (!ok || !stretch) {
+		stop_ok=bb_stop(t);
+		if (!stop_ok && !ok) { /* STOP failed but transfer already failed; log */ }
+	} else {
+		/* stretch held: transfer ok, stretch requested. Return with active=true. */
+		t->active=true;
+		return true;
+	}
+	/* Verify bus idle after STOP: both lines high */
+	bool idle=bb_level(t,BB_SDA) && bb_level(t,BB_SCL);
+	t->active=false;
+	return ok && stop_ok && idle;
 }
 static bool
 bb_prepare(struct tas *t)
@@ -242,6 +258,19 @@ transfer(struct tas *t,bool receive,uint8_t *bytes,unsigned n,bool stretch)
 				if (i+1==words && (fifo&0x80000000u) && valid && valid<4) count=valid;
 				for (unsigned j=0;j<count;j++) { if (done>=n) return fail(t,"RX length"); bytes[done++]=(uint8_t)(v>>(8*j)); }
 			}
+			/* Drain complete when done==n AND no more FIFO data pending */
+			if (done==n && !(fifo&0x80000000u) && !(fifo&0x1ffffff)) {
+				/* Wait for transfer complete bit */
+				for (unsigned drain_loops=0; drain_loops<1000 && now(t)<limit; drain_loops++) {
+					status=rd(t,SE+0x610);
+					if (status&1) {
+						wr(t,SE+0x618,status); t->active=stretch;
+						return done==n;
+					}
+					if (status&ERRORS) break;
+					if (!pause_us(t,1)) break;
+				}
+			}
 		} else if (!(status&1)) {
 			uint32_t used=rd(t,SE+0x800)&0xfffffff;
 			if (used>t->depth) return fail(t,"TX FIFO count");
@@ -249,12 +278,35 @@ transfer(struct tas *t,bool receive,uint8_t *bytes,unsigned n,bool stretch)
 				uint32_t v=0; for (unsigned j=0;j<4 && done<n;j++) v|=(uint32_t)bytes[done++]<<(8*j);
 				wr(t,SE+0x700,v);
 			}
+			/* TX complete when all bytes written and FIFO will drain */
+			if (done==n) {
+				/* Wait for TX FIFO empty and transfer complete */
+				for (unsigned drain_loops=0; drain_loops<1000 && now(t)<limit; drain_loops++) {
+					status=rd(t,SE+0x610);
+					if (status&1) {
+						wr(t,SE+0x618,status); t->active=stretch;
+						return done==n;
+					}
+					if (status&ERRORS) break;
+					if (!(rd(t,SE+0x800)&0xfffffff)) { /* TX FIFO empty */ }
+					if (!pause_us(t,1)) break;
+				}
+			}
 		}
 		if (status&1) {
 			wr(t,SE+0x618,status); t->active=stretch;
 			return done==n || fail(t,"short transfer");
 		}
 		if (!pause_us(t,5)) break;
+	}
+	/* Timeout: attempt graceful cleanup before failing */
+	if (t->active) {
+		wr(t,SE+0x604,4); /* Stop command */
+		for (unsigned stop_loops=0; stop_loops<200 && now(t)<limit; stop_loops++) {
+			status=rd(t,SE+0x610);
+			if (status&1) { wr(t,SE+0x618,status); break; }
+			if (!pause_us(t,1)) break;
+		}
 	}
 	if (status&(1u<<10)) { t->r->nacks++; return fail(t,"NACK"); }
 	if (status&(1u<<13)) { t->r->arbitration++; return fail(t,"arbitration"); }
@@ -423,22 +475,32 @@ restore(struct tas *t,uint64_t deadline)
 	if (t->reset) { wr(t,PIN(76)+4,0);t->r->reset_low=(rd(t,PIN(76)+4)&3)==0; }
 	else t->r->reset_low=(rd(t,PIN(76)+4)&3)==0;
 	bool idle=true;
+	bool se_idle=true;
 	if (t->se) {
 		if (t->active || (rd(t,SE+0x40)&3)) {
-			wr(t,SE+0x604,4);idle=poll(t,SE+0x610,1u<<4,1u<<4,200);
-			if (!idle) { wr(t,SE+0x604,2);idle=poll(t,SE+0x610,1u<<5,1u<<5,200); }
+			wr(t,SE+0x604,4);se_idle=poll(t,SE+0x610,1u<<4,1u<<4,200);
+			if (!se_idle) { wr(t,SE+0x604,2);se_idle=poll(t,SE+0x610,1u<<5,1u<<5,200); }
 		}
 		for (unsigned i=0;i<64 && (rd(t,SE+0x804)&0x1ffffff);i++) (void)rd(t,SE+0x780);
 		wr(t,SE+0x618,0xffffffff);
-		idle=idle && !(rd(t,SE+0x40)&3) && !(rd(t,SE+0x800)&0xfffffff) && !(rd(t,SE+0x804)&0x1ffffff);
+		se_idle=se_idle && !(rd(t,SE+0x40)&3) && !(rd(t,SE+0x800)&0xfffffff) && !(rd(t,SE+0x804)&0x1ffffff);
 		for (unsigned i=NSAVE;i>0;i--) wr(t,SE+saved_regs[i-1],t->regs[i-1]);
-		for (unsigned i=0;i<NSAVE;i++) idle=idle && rd(t,SE+saved_regs[i])==t->regs[i];
+		for (unsigned i=0;i<NSAVE;i++) se_idle=se_idle && rd(t,SE+saved_regs[i])==t->regs[i];
 	}
-	if (t->bb && t->active) (void)bb_stop(t);
-	t->r->se_restored=idle;
+	bool bb_idle=true;
+	if (t->bb && t->active) {
+		/* GPIO helper continues after stretch timeout; STOP has idle result */
+		bb_idle=bb_stop(t);
+	}
+	/* GPIO pins restoration continues regardless of SE/BB idle state */
 	t->r->pins_restored=true;
 	if (t->pins_set) for (unsigned i=0;i<2;i++) { wr(t,PIN(85+i),t->pins[i]);t->r->pins_restored&=rd(t,PIN(85+i))==t->pins[i]; }
 	if (t->bb) for (unsigned i=0;i<2;i++) { wr(t,PIN(85+i)+4,t->bb_io[i]);t->r->pins_restored&=(rd(t,PIN(85+i)+4)&2)==(t->bb_io[i]&2); }
+
+	/* STOP idle result recorded separately */
+	t->r->bb_stop_idle=bb_idle;
+
+	t->r->se_restored=se_idle;
 	t->r->clocks_restored=true;
 	if (t->clocks) {
 		if (t->rcg_changed) {
@@ -518,8 +580,8 @@ tas_run(const struct mi8_tas_io *io,const uint8_t *raw,size_t size,
 	r->ok=true;r->stage="complete";
 out:
 	restore(&t,deadline);
-	if (!r->pins_restored || !r->clocks_restored || !r->se_restored || !r->reset_low) { r->ok=false;fail(&t,"restore incomplete"); }
-	LOG(&t,"mi8rp: 14: tas2557 id=%02x regs=%s fw=goer blocks=%u/4 powered=no reset=%s pins=%s SE=%s clocks=%s result=%s stage=%s word=%u commands=%u transfers=%u NACK=%u arbitration=%u timeout=%u\n",regs[3],match?"match":"unconfirmed",r->blocks,r->reset_low?"low":"UNKNOWN",r->pins_restored?"restored":"Pending",r->se_restored?"restored":"Pending",r->clocks_restored?"restored":"Pending",r->error?r->error:"PASS",r->stage,t.word,r->commands,r->transfers,r->nacks,r->arbitration,r->timeouts);
+	if (!r->pins_restored || !r->clocks_restored || !r->se_restored || !r->reset_low || !r->bb_stop_idle) { r->ok=false;fail(&t,"restore incomplete"); }
+	LOG(&t,"mi8rp: 14: tas2557 id=%02x regs=%s fw=goer blocks=%u/4 powered=no reset=%s pins=%s SE=%s clocks=%s BB_stop=%s result=%s stage=%s word=%u commands=%u transfers=%u NACK=%u arbitration=%u timeout=%u\n",regs[3],match?"match":"unconfirmed",r->blocks,r->reset_low?"low":"UNKNOWN",r->pins_restored?"restored":"Pending",r->se_restored?"restored":"Pending",r->clocks_restored?"restored":"Pending",r->bb_stop_idle?"idle":"Pending",r->error?r->error:"PASS",r->stage,t.word,r->commands,r->transfers,r->nacks,r->arbitration,r->timeouts);
 	return r->ok;
 }
 
@@ -1128,19 +1190,20 @@ static void session_control_thread(void *arg,wait_result_t result) {
   while(mi8_tas_session_tick()) delay_for_interval(2,NSEC_PER_MSEC);
  thread_terminate(current_thread());
 }
-void mi8_tas_session_start(uint64_t deadline) {
+bool mi8_tas_session_start(uint64_t deadline) {
  memset(&session,0,sizeof(session));SP(session.state,MI8_AMP_PREPARING);session_prepare_deadline=deadline;
  for(unsigned i=0;i<sizeof(maps)/sizeof(maps[0]);i++) {
   if(!maps[i].va)maps[i].va=ml_io_map(maps[i].phys,maps[i].size);
-  if(!maps[i].va){SP(session.reason,1);SP(session.state,MI8_AMP_LATCHED_OFF);SP(session.done,1);return;}
+  if(!maps[i].va){SP(session.reason,1);SP(session.state,MI8_AMP_LATCHED_OFF);SP(session.done,1);return false;}
  }
  if(!irq_page)irq_page=ml_io_map(PIN(28),0x4000);
  if(irq_page){amp_panic_bind();session_panic_configure();}
  session_started=irq_page!=0;
- if(!irq_page || kernel_thread_start(session_control_thread,NULL,&session_thread)!=KERN_SUCCESS){SP(session.reason,1);SP(session.state,MI8_AMP_LATCHED_OFF);SP(session.done,1);return;}
+ if(!irq_page || kernel_thread_start(session_control_thread,NULL,&session_thread)!=KERN_SUCCESS){SP(session.reason,1);SP(session.state,MI8_AMP_LATCHED_OFF);SP(session.done,1);return false;}
  /* Initialization only, before PCM/AFE exist; feeder never waits for wake/mute. */
  while(SA(session.state)==MI8_AMP_PREPARING && native_now(NULL)<deadline) delay_for_interval(2,NSEC_PER_MSEC);
- if(SA(session.state)==MI8_AMP_PREPARING){mi8_tas_session_expired();native_write(NULL,PIN(76)+4,0);SP(session.reset_low,(native_read(NULL,PIN(76)+4)&3)==0);}
+ if(SA(session.state)==MI8_AMP_PREPARING){mi8_tas_session_expired();native_write(NULL,PIN(76)+4,0);SP(session.reset_low,(native_read(NULL,PIN(76)+4)&3)==0);return false;}
+ return true;
 }
 bool mi8_tas_session_join(void) {
  if(!session_started || SA(session.expired))return false;

@@ -26,10 +26,13 @@ typedef int (*irq_handler_t)(int, void *);
 #define ATH10K_FLAG_CORE_REGISTERED 1
 static int ath10k_debug_mask;
 static bool locked, cancel_prepare, cancel_offer, fail_probe, stop_in_tx, newer, retired;
-static unsigned elapsed, removed, detached, finished, launched, released_at;
+static bool claim_ok = true, release_ok = true;
+static unsigned elapsed, removed, detached, finished, launched, released_at, claims, releases;
 int lx_start(void);
 void lx_stop(void);
 int lx_transmit(const unsigned char *,unsigned long);
+static int lx_os_snoc_mmio_claim(void) { assert(!locked); claims++; return claim_ok; }
+static int lx_os_snoc_mmio_release(void) { assert(!locked); releases++; return release_ok; }
 static void lx_os_lock(void) { assert(!locked); locked=true; }
 static void lx_os_unlock(void) { assert(locked); locked=false; }
 static void lx_tell(const char *msg,...) { (void)msg; assert(!locked); }
@@ -95,7 +98,19 @@ int main(void) {
  lx_stop(); assert(removed==3 && bus.up && !bus.stop_requested && elapsed==30);
  lx_stop(); assert(removed==4 && finished==5 && !locked);
  retired=true; assert(lx_start()==EBUSY && !bus.up && removed==5 && finished==6);
- puts("SNOC lifecycle: probe, offer, TX timeout, drain, concurrent stop and generation change PASS");
+ unsigned c0=claims, r0=releases, rem=removed, det=detached, fin=finished;
+ claim_ok=false;
+ assert(lx_start()==EBUSY && claims==c0+1 && releases==r0 && removed==rem &&
+     detached==det+1 && finished==fin+1 && !bus.mmio_claimed && !bus.up && !locked);
+ claim_ok=true; release_ok=false; retired=false;
+ assert(!lx_start() && !bus.starting && bus.mmio_claimed);
+ lx_stop();
+ assert(removed==rem+1 && detached==det+2 && finished==fin+2 && bus.mmio_claimed && !locked);
+ release_ok=true;
+ assert(releases==r0+1 && !lx_start());
+ lx_stop();
+ assert(removed==rem+2 && finished==fin+3 && !bus.mmio_claimed && releases==r0+2 && !locked);
+ puts("SNOC lifecycle: probe, offer, TX timeout, drain, concurrent stop, generation change, MMIO claim/release PASS");
 }
 '''.replace('@STATE@', state).replace('@BODY@', body)
 with tempfile.TemporaryDirectory(dir='/tmp') as tmp:

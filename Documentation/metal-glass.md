@@ -495,6 +495,42 @@ milliseconds).
 - **Tessellation factors**: patches are drawn at one level (above), with no per-patch factors and no
   crack-free edges between patches of different levels.
 - **More than 16 textures in a stage**: freedreno binds 16 without bindless, and so does this library.
+- **Several gigabytes of GPU memory at 710 MHz (beryllium, 6 December)**: no captured VA exhaustion.
+  With the A630's table read as a v1 through the legacy HFI, submissions ran at the board's selected speeds;
+  this alone does not establish sustained rendering. At 710 MHz, 300 s in, one process
+  (iconservicesagent, the icon cache) was refused a texture —
+  "the driver gave no buffer of 880640 bytes: Cannot allocate memory" — and asked 650 times a second from then on.
+  `gpu_va=1 gpu_log=1` at that speed said: **1714 MB in 5014 buffers, longest run free 1548 MB, 0 allocations
+  refused** — the addresses were never short. The 5014 buffers are the icon cache's textures and `gpu_kept_seconds`
+  (10 s, the kept buffers' own size keyed) holding on to the same sizes. Physical-memory allocation and buffer
+  retention are candidates to investigate (Linux bounds allocations in `msm_gem_new`: a quarter of the system's
+  memory for all programs); these VA statistics alone do not explain the refusal.
+- **Buffer refusals and allocator regression coverage (beryllium)**: a later capture said **1533 MB in 5309 buffers,
+  longest run free 2050 MB, 3 holes, 0 KB lost**; memory accounting said 26 MB free, 340 MB files, 1875 MB wired and
+  503 MB compressor (366 MB available). These numbers do not establish VA exhaustion or a free-list limit as the
+  cause of the refusals. The original free-only allocator could coalesce arbitrary-order frees; it did not require
+  allocation-order frees, and a count of live buffers is not a count of free holes. Memory pressure and retention
+  remain to be investigated, including refusals seen while the system still reported free pages.
+  The allocator now keeps only free ranges, growing beyond its initial 1024 entries; VA ownership is separate from
+  page unmapping, and an address is returned only after its mappings can safely go. Empty page tables are detached,
+  their growable bookkeeping preserves both active and retired tables, and detached tables are reused only after
+  successful SMMU TLB synchronization or with the context off. Host tests under ASan/UBSan cover 8192 live buffers,
+  arbitrary-order frees, more than 2048 page tables, metadata-allocation failures and a TLB timeout. Those tests
+  validate the repairs, not the cause of a phone's earlier memory refusal.
+  Two timed RAM boots used the same repaired kernel, with `gpu_va=1`, no `gpu_log`, and
+  `loader_return_after=300`; both returned to Android and all four saved log slots were recovered:
+
+  | Selected speed | Last captured log | Last VA accounting | GPU submission timeout |
+  | --- | --- | --- | --- |
+  | 710 MHz (`adreno_speed=5`) | 306.9 s | 2052 MB / 5927 buffers; longest free run 1531 MB; 0 KB lost, 0 VA refusals | 207.6 s: submission 96, completion still 93 |
+  | 414 MHz (`adreno_speed=3`) | 302.1 s | 1272 MB / 5637 buffers; longest free run 2311 MB; 0 KB lost, 0 VA refusals | 219.9 s: submission 86, completion still 83 |
+
+  Both accepted HFI v1 and the selected legacy DCVS request. Neither capture contains a memory-allocation
+  refusal, but **neither is a clean GPU/rendering pass**: both dropped display swaps and explicitly timed out
+  with three submissions outstanding. At the timeout the ring read/write pointers matched (2319 at 710 MHz,
+  2079 at 414 MHz), with zero logged command-processor fault, interrupt and protection fields. Those snapshots
+  do not identify the cause or exclude other GPU/SMMU faults. Lowering the clock did not avoid the stall;
+  zero lost/refused VA does not prove the earlier physical-memory refusals fixed.
 - **Simdgroup matrices on the hardware**: the 8x8 products, loads and stores compile and their lane arithmetic
   is checked in Python, but softpipe has no shuffle, so no product has run on a GPU yet; the first MLX
   kernel on the phone is the check. Asynchronous simdgroup copies (`air.simdgroup_async_copy_2d`, MPS's

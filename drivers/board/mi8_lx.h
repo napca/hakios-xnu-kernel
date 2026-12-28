@@ -10,6 +10,8 @@
 #define _SYS_MI8_LX_H_
 #include <stdint.h>
 
+struct hakios_board;
+
 struct lx_wlfw_ce_tgt { uint32_t pipe_num, pipe_dir, nentries, nbytes_max, flags; };   /* = mi8_wlfw_ce_tgt_pipe_cfg_s_v01 */
 struct lx_wlfw_ce_svc { uint32_t service_id, pipe_dir, pipe_num; };                     /* = mi8_wlfw_ce_svc_pipe_cfg_s_v01 */
 struct lx_wlfw_shadow { uint16_t ce_id, reg_offset; };                                  /* = mi8_wlfw_shadow_reg_cfg_s_v01 */
@@ -36,4 +38,9 @@ bool mi8_wsmmu_map(uint64_t physical, uint64_t size);
 bool mi8_wsmmu_unmap(uint64_t physical, uint64_t size);
 bool mi8_lx_irq_lines(uint32_t *first);                                 /* the GIC number of CE0's SPI, when interrupts are wanted */
 void mi8_wifi_stop(void);                                               /* orderly ath10k teardown and summary on exit */
+/* WCN3990 SNOC MMIO ownership: the exact passive descriptor window may be
+ * mapped only while this board owns the claim. Mapping is never unmapped, so
+ * release refuses after any mapping; callers must stop and drain users first. */
+bool lx_snoc_mmio_claim(const struct hakios_board *board);
+bool lx_snoc_mmio_release(const struct hakios_board *board);
 #endif

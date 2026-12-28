@@ -1,5 +1,7 @@
 # Devices
 
+This branch includes `arch/arm64/boot/dts/beryllium` for Xiaomi Poco F1 host development.
+
 A device is described by data, in two files of its package:
 
 | What | Where | What it says |
